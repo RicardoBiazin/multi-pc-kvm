@@ -164,9 +164,28 @@ def baixar(release: Release, destino: pathlib.Path, abrir=_abrir_url,
         raise ErroDeAtualizacao(f"falha ao baixar a atualizacao: {exc}") from exc
 
 
+def ambiente_limpo(base=None) -> dict:
+    """Ambiente para subir OUTRO .exe a partir de um processo congelado.
+
+    O filho de um --onefile carrega `_PYI_APPLICATION_HOME_DIR` e companhia. Um
+    .exe novo que as herde NAO extrai o proprio pacote: usa a pasta `_MEI` do
+    processo que o lancou -- e o apaga por baixo quando esse sai. Foi o que matou
+    o ajudante da atualizacao 2.7.2 -> 2.8.0 (28/11/2026): `base_library.zip`
+    sumiu no meio do `--pos-atualizacao` e o programa nao reabriu. Pela tarefa
+    agendada o ambiente ja' nasce limpo, por isso as atualizacoes anteriores
+    funcionaram; so' a janela (sem tarefa) caia aqui. Pior: o `--conferir-pacote`
+    tambem herdava, e conferia o pacote ANTIGO em vez do baixado.
+    """
+    amb = dict(os.environ if base is None else base)
+    for chave in [k for k in amb if k.upper().startswith(("_PYI_", "_MEIPASS"))]:
+        del amb[chave]
+    amb["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    return amb
+
+
 def conferir_executavel(caminho: pathlib.Path, executar=subprocess.run) -> bool:
     """O .exe novo abre e importa tudo? (`--conferir-pacote`, sem pedir UAC)."""
-    ambiente = {**os.environ, "__COMPAT_LAYER": "RunAsInvoker"}
+    ambiente = {**ambiente_limpo(), "__COMPAT_LAYER": "RunAsInvoker"}
     try:
         r = executar([str(caminho), "--conferir-pacote"], timeout=120,
                      env=ambiente, creationflags=0x08000000)
@@ -211,6 +230,7 @@ def lancar_ajudante(exe: pathlib.Path, via_tarefa: bool) -> None:
         return
     DETACHED_PROCESS, NOVO_GRUPO, SEM_JANELA = 0x8, 0x200, 0x08000000
     subprocess.Popen([str(exe), "--pos-atualizacao"], close_fds=True,
+                     env=ambiente_limpo(),
                      creationflags=DETACHED_PROCESS | NOVO_GRUPO | SEM_JANELA)
 
 
@@ -416,6 +436,7 @@ def pos_atualizacao(pasta: pathlib.Path | None = None, *, rodar=_rodar,
                 novo_pid["pid"] = abrir_janela(exe)
             else:
                 p = subprocess.Popen([str(exe)], close_fds=True,
+                                     env=ambiente_limpo(),
                                      creationflags=0x8 | 0x200)
                 novo_pid["pid"] = p.pid
 

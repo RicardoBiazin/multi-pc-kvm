@@ -1227,6 +1227,35 @@ def teste_atualizacao() -> None:
 
     checar("exe que nem abre reprova", not atu.conferir_executavel(pathlib.Path("x.exe"), quebra))
 
+    # O .exe novo lancado de dentro de um processo congelado NAO pode herdar a
+    # extracao dele (28/11/2026: o ajudante perdeu o base_library.zip e o
+    # programa nao reabriu depois de atualizar pela janela).
+    sujo = {"_PYI_APPLICATION_HOME_DIR": r"C:\T\_MEI1", "_PYI_ARCHIVE_FILE": r"C:\x.exe",
+            "_PYI_PARENT_PROCESS_LEVEL": "1", "_MEIPASS2": r"C:\T\_MEI1",
+            "PYINSTALLER_RESET_ENVIRONMENT": "0", "PATH": "p", "TEMP": "t"}
+    limpo = atu.ambiente_limpo(sujo)
+    checar("ambiente limpo: sem _PYI_*/_MEIPASS2, com RESET=1, o resto intacto",
+           not any(k.startswith(("_PYI_", "_MEIPASS")) for k in limpo)
+           and limpo["PYINSTALLER_RESET_ENVIRONMENT"] == "1"
+           and limpo["PATH"] == "p" and limpo["TEMP"] == "t", str(sorted(limpo)))
+    lancado: dict = {}
+    popen_real, ambiente_real = atu.subprocess.Popen, atu.os.environ
+    atu.subprocess.Popen = lambda cmd, **kw: lancado.update(cmd=cmd, **kw)
+    atu.os.environ = sujo
+    try:
+        atu.lancar_ajudante(pathlib.Path("x.exe"), False)
+        visto.clear()
+        atu.conferir_executavel(pathlib.Path("x.exe"), executar)
+    finally:
+        atu.subprocess.Popen, atu.os.environ = popen_real, ambiente_real
+    checar("o ajudante sobe com ambiente limpo",
+           lancado["cmd"][1] == "--pos-atualizacao"
+           and "_PYI_ARCHIVE_FILE" not in lancado["env"]
+           and lancado["env"]["PYINSTALLER_RESET_ENVIRONMENT"] == "1", str(lancado))
+    checar("a conferencia do pacote novo tambem (senao conferia o antigo)",
+           "_PYI_APPLICATION_HOME_DIR" not in visto["env"]
+           and visto["env"]["PYINSTALLER_RESET_ENVIRONMENT"] == "1")
+
     # -- aplicar: a troca por renomeacao -----------------------------------------
     def cenario(pasta, baixar_ok=True, conferir_ok=True, ajudante_ok=True):
         exe = pasta / "MultiPC-KVM.exe"

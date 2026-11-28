@@ -351,6 +351,14 @@ Como ela se protege:
    Com o início automático, o ajudante sobe por uma tarefa agendada própria
    (`MultiPC-KVM-atualizar`, apagada no fim): a principal mata tudo o que lançou.
 
+**Atenção (v2.8.0 → v2.8.1).** Atualizar *pela janela* (sem o início automático)
+a partir da v2.8.0 ou anterior falha: o ajudante herdava as variáveis `_PYI_*` do
+processo que o lançou, não extraía o próprio pacote e perdia a pasta `_MEI` quando o
+antigo saía — o programa fechava e não reabria (28/11/2026). Pela tarefa do início
+automático sempre funcionou. A v2.8.1 sobe o `.exe` novo e o ajudante com ambiente
+limpo (`atualizacao.ambiente_limpo`; confirmado com processos congelados de verdade);
+quem está na v2.8.0 ou antes troca o `.exe` à mão uma vez, ou atualiza pelo início automático.
+
 A atualização reinicia o KVM por alguns segundos. Só o `.exe` se atualiza; do código
 -fonte, use `git pull`. O primeiro `.exe` com este recurso (v2.7.0) ainda é trocado à mão.
 
