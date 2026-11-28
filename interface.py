@@ -328,8 +328,17 @@ class Janela(tk.Tk):
                                        command=self._verificar_atualizacao)
         self.botao_versao.grid(row=1, column=0, columnspan=2, sticky="w", pady=(6, 0))
         self.var_dica_atalhos = tk.StringVar(value=self._texto_dos_atalhos())
-        ttk.Label(mais, textvariable=self.var_dica_atalhos).grid(
-            row=0, column=2, padx=8)
+        ttk.Label(mais, textvariable=self.var_dica_atalhos, wraplength=640,
+                  justify="left").grid(row=2, column=0, columnspan=4, sticky="w",
+                                       pady=(6, 0))
+        # Energia: age em TODOS os PCs. Desligar e hibernar pedem confirmacao.
+        energia_q = ttk.Frame(baixo)
+        energia_q.grid(row=3, column=0, columnspan=8, sticky="w", pady=(6, 0))
+        ttk.Label(energia_q, text="Todos os PCs:").grid(row=0, column=0, padx=(0, 6))
+        for i, (acao, texto) in enumerate(self.ACOES_DE_ENERGIA, start=1):
+            ttk.Button(energia_q, text=texto,
+                       command=lambda a=acao: self._energia(a)).grid(
+                row=0, column=i, padx=3)
         self.var_ouvir: dict[str, tk.BooleanVar] = {}
         self.var_ouvir_todos = tk.BooleanVar()
         self.var_volume = tk.IntVar(value=int(self.cfg.get("volume_audio", 100)))
@@ -672,6 +681,35 @@ class Janela(tk.Tk):
         self.motor.parar()
         self.destroy()
 
+    ACOES_DE_ENERGIA = (("desligar_todos", "Desligar todos..."),
+                        ("hibernar_todos", "Hibernar todos..."),
+                        ("acordar_todos", "Acordar todos"),
+                        ("cancelar_desligamento", "Cancelar desligamento"))
+    PERGUNTAS_DE_ENERGIA = {
+        "desligar_todos": ("Desligar TODOS os PCs (este tambem)?\n\nO que estiver "
+                           "aberto e nao salvo pode ser perdido. Ha' 20 s para "
+                           "desistir (Cancelar desligamento)."),
+        "hibernar_todos": ("Hibernar TODOS os PCs (este tambem)?\n\nOs programas "
+                           "voltam como estavam. Exige a hibernacao ligada no "
+                           "Windows (powercfg /hibernate on).")}
+
+    def _energia(self, acao: str) -> None:
+        """Desligar/hibernar/acordar/cancelar em todos os PCs. Com o inicio
+        automatico, o motor e' do agente (outro processo): o pedido vai pelo
+        config.json e ele o executa em ate' 2 s."""
+        pergunta = self.PERGUNTAS_DE_ENERGIA.get(acao)
+        if pergunta and not messagebox.askyesno(conf.APP, pergunta, icon="warning"):
+            return
+        if self.motor.executar_acao(acao):
+            self._avisar("pedido enviado")
+            return
+        try:
+            conf.pedir_acao(acao)
+        except OSError as exc:
+            messagebox.showerror(conf.APP, f"Nao consegui pedir ao programa: {exc}")
+            return
+        self._avisar("pedido enviado ao inicio automatico (leva ate' 2 s)")
+
     def _texto_dos_atalhos(self) -> str:
         """A linha de dica sob os botoes, com as letras de agora."""
         import politica as pol
@@ -681,6 +719,9 @@ class Janela(tk.Tk):
         textos = (("alternar_troca", "liga/desliga a troca"),
                   ("varias_maquinas", "teclado em todos os PCs"),
                   ("bloquear_todos", "(2x) bloqueia todos"),
+                  ("desligar_todos", "(2x) desliga todos"),
+                  ("hibernar_todos", "(2x) hiberna todos"),
+                  ("acordar_todos", "acorda os que estao fora"),
                   ("reconectar", "atualiza as conexoes"))
         partes = [f"Ctrl+Alt+{p.letra_de(a)} {t}" for a, t in textos if p.letra_de(a)]
         return "  |  ".join(partes) or "Nenhum atalho de acao definido"
@@ -708,8 +749,10 @@ class Janela(tk.Tk):
         ("avisos_na_bandeja", "Avisos na bandeja (troca ligada/desligada, modo "
                               "varios PCs)", True),
         ("so_mesma_subrede", "So' aceitar PCs da mesma sub-rede (seguranca)", True),
-        ("validar_dns_reverso", "Validar o IP pelo DNS reverso: o nome do PC "
-                                "precisa bater (seguranca)", True),
+        ("validar_dns_reverso", "Validar o IP pelo DNS reverso: recusa so' se o DNS "
+                                "disser OUTRO nome (seguranca)", True),
+        ("acordar_ao_mexer", "Acordar os outros PCs (Wake-on-LAN) ao ligar o "
+                             "programa e ao voltar a mexer no mouse", True),
     )
     ROTULOS_DE_ATUALIZACAO = {
         "avisar": "so' avisar quando houver versao nova (padrao)",
@@ -790,6 +833,9 @@ class Janela(tk.Tk):
         nomes = (("alternar_troca", "liga/desliga a troca"),
                  ("varias_maquinas", "teclado em todos"),
                  ("bloquear_todos", "bloquear todos (2x)"),
+                 ("desligar_todos", "desligar todos (2x)"),
+                 ("hibernar_todos", "hibernar todos (2x)"),
+                 ("acordar_todos", "acordar os fora"),
                  ("reconectar", "atualizar conexoes"))
         for i, (acao, texto) in enumerate(nomes):
             var_teclas[acao] = tk.StringVar(value=p.letra_de(acao))

@@ -15,10 +15,12 @@ import time
 import audio
 import borda
 import clipboard_win
+import energia
 import entrada_win as ew
 import layout as lay
 import politica as pol
 import protocolo
+import wol
 
 log = logging.getLogger("servidor")
 
@@ -30,11 +32,15 @@ def ip_na_mesma_subrede(ip: str) -> bool:
 
 
 def dns_reverso_confere(ip: str, nome: str, resolver=socket.gethostbyaddr,
-                        prazo: float = 3.0) -> bool:
-    """O DNS reverso do IP diz o mesmo nome que o PC se deu?
+                        prazo: float = 3.0, host: str = "") -> str:
+    """O DNS reverso do IP bate com o PC? "confere", "diferente" ou "sem resposta".
 
-    So' o primeiro rotulo conta ("pc-esq.casa.lan" vale "PC-esq"). O DNS reverso
-    pode demorar: roda numa thread com prazo, e sem resposta o IP NAO confere.
+    Vale o primeiro rotulo ("pc-esq.casa.lan" vale "pc-esq"), contra o NOME do PC
+    no layout OU o nome de rede dele (`host`, que o cliente informa): "PC-esq" e'
+    um rotulo do layout, e o nome real da maquina costuma ser outro
+    (BIAZIN-PC-ESQ). So' "diferente" recusa: sem resposta nao ha' o que validar,
+    e recusar trancou a esquerda na tela de senha em 28/11/2026 (a rede nao tinha
+    registro reverso para o IP).
     """
     achado: list[str] = []
 
@@ -48,8 +54,10 @@ def dns_reverso_confere(ip: str, nome: str, resolver=socket.gethostbyaddr,
     t.start()
     t.join(prazo)
     if not achado:
-        return False
-    return achado[0].split(".")[0].strip().lower() == nome.strip().lower()
+        return "sem resposta"
+    rotulo = achado[0].split(".")[0].strip().lower()
+    aceitos = {nome.strip().lower(), host.split(".")[0].strip().lower()} - {""}
+    return "confere" if rotulo in aceitos else "diferente"
 
 FILA_MAXIMA = 2000  # eventos pendentes antes de comecar a descartar movimento
 INTERVALO_PING = 2.5
@@ -59,6 +67,16 @@ INTERVALO_PING = 2.5
 TIMEOUT_SEM_RESPOSTA = 8.0
 INTERVALO_WATCHDOG = 1.0  # de quanto em quanto o watchdog confere os clientes
 CONFERIR_ESCUTA = 5.0  # s entre conferencias de que o IP da porta ainda existe
+# Wake-on-LAN automatico (wol.py): ao subir, espera os clientes conectarem sozinhos
+# e acorda so' quem faltar; depois, acorda quem estiver fora quando o dono volta a
+# mexer no teclado/mouse apos OCIOSO_MINIMO s parado, ou quando este PC acorda.
+ESPERA_DO_PRIMEIRO_WOL = 20.0
+OCIOSO_MINIMO = 120.0
+RETORNO_DO_OCIOSO = 5.0   # ocioso abaixo disto = acabou de mexer
+PULO_DO_RELOGIO = 15.0    # o relogio andou mais que isto num ciclo de 1 s: o PC dormiu
+INTERVALO_ENTRE_WOL = 60.0
+CICLO_DO_ACORDAR = 1.0    # s entre olhadas no relogio e no tempo ocioso
+ESPERA_ANTES_DE_HIBERNAR = 1.5  # s para a ordem chegar aos clientes antes deste PC cair
 
 
 class Servidor:
@@ -99,6 +117,13 @@ class Servidor:
         self.controle.politica = self.politica
         self.controle.acao = self._pedir_acao
         self.avisar = lambda texto: None  # a bandeja liga aqui (balao de aviso)
+        # Grava uma chave no config.json (o motor liga em configuracao.gravar_chave).
+        # Fica de fora por padrao: teste com cliente real nao pode mexer no config.
+        self.persistir = lambda chave, valor: None
+        self._wol_em = -1e9
+        # Rodam as acoes de energia; trocados nos testes.
+        self._energia = energia
+        self._wol = wol
 
     # -- opcoes e atalhos de acao -------------------------------------------
 
@@ -136,8 +161,131 @@ class Servidor:
             self._avisar_bandeja("Atualizando as conexoes")
         elif nome == "bloquear_todos":
             self.bloquear_todos()
+        elif nome == "desligar_todos":
+            self.desligar_todos(origem)
+        elif nome == "hibernar_todos":
+            self.hibernar_todos(origem)
+        elif nome == "cancelar_desligamento":
+            self.cancelar_desligamento()
+        elif nome == "acordar_todos":
+            self.acordar_ausentes("pedido do usuario", forcar=True, avisar=True)
         else:
             log.debug("acao de atalho desconhecida: %r", nome)
+
+    # -- energia: desligar, hibernar, acordar ---------------------------------
+
+    def desligar_todos(self, origem: str = "") -> None:
+        """Desliga TODOS os PCs, este por ultimo, com um prazo para desistir."""
+        quem = f" (pedido por '{origem}')" if origem else ""
+        log.warning("desligando todos os PCs%s", quem)
+        self.difundir({"t": "energia", "acao": "desligar"})
+        ok, texto = self._energia.desligar()
+        if not ok:
+            log.warning("o Windows recusou desligar este PC: %s", texto)
+        self._avisar_bandeja(
+            f"Desligando todos os PCs em {energia.PRAZO_DE_DESLIGAR} s. Para "
+            f"desistir: menu do icone > Cancelar desligamento")
+
+    def hibernar_todos(self, origem: str = "") -> None:
+        """Hiberna TODOS os PCs. Este espera um instante: se caisse primeiro, a
+        ordem poderia nao ter saido pela rede."""
+        quem = f" (pedido por '{origem}')" if origem else ""
+        log.warning("hibernando todos os PCs%s", quem)
+        self.difundir({"t": "energia", "acao": "hibernar"})
+
+        def depois() -> None:
+            time.sleep(ESPERA_ANTES_DE_HIBERNAR)
+            ok, texto = self._energia.hibernar()
+            if not ok:
+                log.warning("o Windows recusou hibernar este PC: %s", texto)
+        threading.Thread(target=depois, name="hibernar", daemon=True).start()
+
+    def cancelar_desligamento(self) -> None:
+        """Cancela o desligamento pedido (`shutdown /a`) em TODOS os PCs."""
+        log.info("cancelando o desligamento de todos os PCs")
+        self.difundir({"t": "energia", "acao": "cancelar"})
+        ok, texto = self._energia.cancelar()
+        self._avisar_bandeja("Desligamento cancelado" if ok
+                             else "Nao havia desligamento para cancelar")
+
+    def macs_de(self, nome: str) -> list[str]:
+        return list((self.cfg.get("macs") or {}).get(nome) or [])
+
+    def _aprender_macs(self, nome: str, macs) -> None:
+        """Guarda os MACs que o cliente informou: sem eles nao ha' como acordar o
+        PC depois que ele desliga (desligado nao responde nada)."""
+        novos = sorted({m for m in (wol.normalizar_mac(x) for x in macs or []) if m})
+        if not novos:
+            return
+        guardados = self.cfg.setdefault("macs", {})
+        if sorted(guardados.get(nome, [])) == novos:
+            return
+        guardados[nome] = novos
+        log.info("MAC de '%s' guardado para o Wake-on-LAN: %s", nome, ", ".join(novos))
+        try:
+            self.persistir("macs", dict(guardados))
+        except Exception:
+            log.warning("nao consegui gravar os MACs no config.json", exc_info=True)
+
+    def acordar_ausentes(self, motivo: str, forcar: bool = False,
+                         avisar: bool = False) -> int:
+        """Manda o Wake-on-LAN aos PCs do layout que NAO estao conectados.
+
+        `forcar` pula o intervalo minimo entre envios. Devolve quantos PCs
+        receberam o pacote.
+        """
+        agora = time.monotonic()
+        if not forcar and agora - self._wol_em < INTERVALO_ENTRE_WOL:
+            return 0
+        with self._lock:
+            conectados = set(self.clientes)
+        ausentes = [p.nome for p in self.layout.pcs
+                    if p.nome != self.eu and p.nome not in conectados]
+        alvos = {n: self.macs_de(n) for n in ausentes}
+        com_mac = {n: m for n, m in alvos.items() if m}
+        sem_mac = [n for n, m in alvos.items() if not m]
+        if sem_mac and (forcar or avisar):
+            self._avisar_uma_vez(
+                "wol-sem-mac", "sem MAC de %s: so' da' para acordar um PC que ja' "
+                "se conectou a este servidor uma vez", ", ".join(sem_mac))
+        if not com_mac:
+            if avisar:
+                self._avisar_bandeja("Ninguem fora do ar para acordar" if not ausentes
+                                     else "Nao sei o MAC de " + ", ".join(sem_mac))
+            return 0
+        self._wol_em = agora
+        enviados = self._wol.enviar([m for macs in com_mac.values() for m in macs])
+        log.info("Wake-on-LAN para %s (%s): %d pacote(s)", ", ".join(com_mac),
+                 motivo, enviados)
+        if avisar:
+            self._avisar_bandeja("Acordando " + ", ".join(com_mac))
+        return len(com_mac) if enviados else 0
+
+    def _vigiar_acordar(self) -> None:
+        """Acorda os clientes fora do ar quando o programa sobe, quando este PC
+        acorda de um sono e quando o dono volta a mexer depois de um tempo parado."""
+        if self.parar.wait(ESPERA_DO_PRIMEIRO_WOL):
+            return
+        if self.politica.acordar_ao_mexer:
+            self.acordar_ausentes("o programa subiu")
+        relogio = time.time()
+        ocioso_antes = 0.0
+        while not self.parar.wait(CICLO_DO_ACORDAR):
+            agora = time.time()
+            pulo, relogio = agora - relogio, agora
+            ocioso = ew.segundos_ocioso()
+            motivo = ""
+            if pulo > PULO_DO_RELOGIO:
+                motivo = "este PC acordou"
+            elif (ocioso is not None and ocioso_antes >= OCIOSO_MINIMO
+                  and ocioso < RETORNO_DO_OCIOSO):
+                motivo = "mexeram no mouse/teclado depois de um tempo parado"
+            ocioso_antes = ocioso if ocioso is not None else 0.0
+            if motivo and self.politica.acordar_ao_mexer:
+                try:
+                    self.acordar_ausentes(motivo)
+                except Exception:
+                    log.warning("falha ao acordar os outros PCs", exc_info=True)
 
     def atualizar_conexoes(self) -> None:
         """Manda os clientes fecharem a conexao e reconectarem agora."""
@@ -318,7 +466,9 @@ class Servidor:
         threading.Thread(target=self._enviar, name="rede-tx", daemon=True).start()
         threading.Thread(target=self._pingar, name="ping", daemon=True).start()
         threading.Thread(target=self._vigiar, name="watchdog", daemon=True).start()
-        sinc = clipboard_win.Sincronizador(self.difundir, self.parar)
+        threading.Thread(target=self._vigiar_acordar, name="acordar",
+                         daemon=True).start()
+        sinc =clipboard_win.Sincronizador(self.difundir, self.parar)
         sinc.start()
         sinc.compartilhar = self.politica.compartilhar_clipboard
         self.sinc = sinc
@@ -394,10 +544,18 @@ class Servidor:
         if nome != anunciado:
             log.info("'%s' (%s) foi reconhecido pelo IP como '%s'; mandando o "
                      "layout deste servidor", anunciado, endereco[0], nome)
-        if (self.politica.validar_dns_reverso
-                and not dns_reverso_confere(endereco[0], nome)):
-            motivo = (f"o DNS reverso de {endereco[0]} nao diz '{nome}' ('validar "
-                      f"o IP pelo DNS reverso' esta' ligado no servidor)")
+        veredito = "confere"
+        if self.politica.validar_dns_reverso:
+            veredito = dns_reverso_confere(endereco[0], nome,
+                                           host=str(ola.get("host") or ""))
+            if veredito == "sem resposta":
+                self._avisar_uma_vez(
+                    f"dns-sem:{nome}", "o DNS reverso de %s nao respondeu: nao ha' "
+                    "como validar o IP de '%s', e ele foi aceito", endereco[0], nome)
+        if veredito == "diferente":
+            motivo = (f"o DNS reverso de {endereco[0]} diz outro nome que "
+                      f"'{nome}' ('validar o IP pelo DNS reverso' esta' ligado "
+                      f"no servidor)")
             try:
                 conn.enviar({"t": "recusado", "motivo": motivo})
             except Exception:
@@ -423,6 +581,7 @@ class Servidor:
             self.ultimo_pong[nome] = time.monotonic()  # nasce vivo
             self.ips_clientes[nome] = endereco[0]
         self._audio_enviado.pop(nome, None)  # cliente novo: ainda nao sabe de nada
+        self._aprender_macs(nome, ola.get("macs"))
         if antiga is not None:
             antiga.fechar()  # reconexao: derruba a sessao velha
         self.controle.conectados.add(nome)

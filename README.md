@@ -20,8 +20,11 @@ janela. Licença MIT.
 | **Ctrl+Alt+K** | modo *vários PCs*: o que você digita e clica vale em todos ao mesmo tempo |
 | **Ctrl+Alt+L**, duas vezes | bloqueia a sessão de **todos** os PCs |
 | **Ctrl+Alt+R** | atualiza as conexões (fecha e reconecta; no servidor, todos os clientes) |
+| **Ctrl+Alt+D**, duas vezes | **desliga todos** os PCs (20 s para desistir: menu da bandeja > *Cancelar desligamento*, ou `shutdown /a`) |
+| **Ctrl+Alt+H**, duas vezes | **hiberna todos** os PCs |
+| **Ctrl+Alt+W** | **acorda** os PCs que estão fora do ar (Wake-on-LAN) |
 
-Os quatro últimos funcionam em qualquer PC que tenha teclado ligado. Em *Opções da
+Os últimos sete funcionam em qualquer PC que tenha teclado ligado. Em *Opções da
 troca de PC* dá para **trocar a letra** de cada um (`Ctrl+Alt+<letra>`; uma letra de A a
 Z, sem repetir; vazia = sem atalho) ou desligar todos. Em teclados com AltGr,
 `Ctrl+Alt+letra` pode digitar um caractere: é para isso que a letra é trocável.
@@ -147,7 +150,7 @@ pergunta uma vez (e "Não perguntar de novo" guarda a resposta no `config.json`)
 explicando que sem ele o teclado e o mouse não passam na tela de senha. "Ligar
 agora" faz o mesmo que marcar *Iniciar com o Windows*; não precisa rodar o `.bat`.
 
-**Quanto demora na tela de bloqueio.** A cada bloqueio e desbloqueio nasce um agente novo, no desktop novo, e o mouse so' atravessa depois que ele conecta: de poucos segundos ate' ~10 s medidos (27/11/2026), a maior parte desembrulhando o `.exe`, que e' `--onefile`. O diagnostico de partida roda ao lado, fora do caminho. Tentou-se fazer o agente reaproveitar a pasta extraida pelo supervisor (v2.6.1), mas na v2.7.0 ele morreu no primeiro import com o agente de verdade; ficou **desligado** (`servico.REAPROVEITAR_EXTRACAO`) ate' alguem prova-lo assim. Se o agente morrer, `erro-fatal-agente.txt` (ao lado do `.exe`) traz o traceback, e o processo sai com codigo 1 em vez de ficar pendurado numa caixa de erro que ninguem ve'.
+**Quanto demora na tela de bloqueio.** A cada bloqueio e desbloqueio nasce um agente novo, no desktop novo, e o mouse so' atravessa depois que ele conecta: de poucos segundos ate' ~10 s medidos (27/11/2026), a maior parte desembrulhando o `.exe`, que e' `--onefile`. O diagnostico de partida roda ao lado, fora do caminho. Tentou-se fazer o agente reaproveitar a pasta extraida pelo supervisor (v2.6.1); ficou **desligado** (`servico.REAPROVEITAR_EXTRACAO`). A morte do agente na v2.7.0 ("partially initialized module 'typing'") **nao** era do reaproveitamento: era uma **corrida de imports** entre a thread do diagnostico de partida e a principal no `.exe` congelado, e voltou na v2.7.2. Desde a v2.8.0 o agente importa os modulos pesados antes de abrir a thread (`app.precarregar_modulos`); numa sonda congelada a corrida falhou 1 de 100 vezes na ordem antiga e 0 de 100 na nova (a corrida e' rara: 0/100 nao a exclui, so' a torna improvavel). Se o agente morrer, `erro-fatal-agente.txt` (ao lado do `.exe`) traz o traceback, e o processo sai com codigo 1 em vez de ficar pendurado numa caixa de erro que ninguem ve'.
 
 ### O supervisor e o agente
 
@@ -281,7 +284,8 @@ leitura (exceto o cursor desenhado, que é de cada PC).
 | **Compartilhar a área de transferência** | desligada, nada sai e nada é gravado (texto, imagem e arquivos) |
 | **Avisos na bandeja** | balão quando a troca liga/desliga, o modo vários PCs muda, ou a conexão cai/volta |
 | **Só aceitar PCs da mesma sub-rede** | o servidor recusa conexões vindas de fora das redes dele |
-| **Validar o IP pelo DNS reverso** | o DNS reverso do IP tem de dizer o nome do PC (sem DNS reverso na rede, ligar isto recusa todo mundo) |
+| **Validar o IP pelo DNS reverso** | recusa o PC só se o DNS reverso do IP disser **outro** nome (vale o nome do layout ou o nome de rede do PC). Sem resposta do DNS, aceita e avisa no log: até a v2.7.2 recusava, e trancou a esquerda na tela de senha (28/11/2026) |
+| **Acordar os outros PCs ao mexer** | Wake-on-LAN (abaixo): ao ligar o programa, ao este PC acordar e ao voltar a mexer depois de 2 min parado, manda o pacote aos PCs que estão fora |
 | **Desenhar o cursor** | num PC **sem mouse** o Windows não mostra o cursor; esta opção desenha uma setinha que acompanha a posição |
 
 A cor do ícone na bandeja mostra o estado: **cinza** parado, **amarelo** no ar sem
@@ -290,6 +294,36 @@ ninguém do outro lado, **verde** conectado, **vermelho** com erro.
 O **modo vários PCs** (`Ctrl+Alt+K`) só liga com o cursor e o teclado no próprio
 servidor e pelo menos um PC conectado. Enquanto estiver ligado, a borda não troca
 de PC (todos já recebem tudo); desligue com o mesmo atalho, ou use o pânico.
+
+## Desligar, hibernar e acordar todos os PCs
+
+**Desligar** e **hibernar** (`Ctrl+Alt+D` / `Ctrl+Alt+H`, duas vezes cada, ou os botões
+*Todos os PCs* da janela, que pedem confirmação) rodam `shutdown.exe` em cada PC; o
+servidor cai por último. O desligamento dá **20 s** de prazo (*Cancelar desligamento*
+na bandeja ou na janela cancela em todos). Hibernar exige a hibernação ligada no
+Windows (`powercfg /hibernate on`, como Administrador): sem ela o `shutdown /h` falha e
+o log diz isso. Quem pede pode ser o teclado de qualquer PC; quem executa é o servidor.
+
+**Acordar** usa o *Wake-on-LAN*: um "pacote mágico" (6 × `FF` + 16 × MAC, UDP nas portas
+9 e 7, por todas as redes reais) que o servidor manda aos clientes **fora do ar**. O MAC
+de cada cliente é **aprendido na conexão** e gravado no `config.json` (`macs`): com o PC
+desligado já é tarde para perguntar, então cada cliente precisa ter conectado uma vez.
+O envio é automático (opção *Acordar os outros PCs ao mexer*) quando o programa sobe
+(depois de 20 s, para quem já está ligado conectar sozinho), quando o servidor acorda do
+sono e quando você volta a mexer no mouse/teclado depois de 2 min parado, no máximo uma
+vez por minuto; `Ctrl+Alt+W` e o menu da bandeja mandam na hora.
+
+O que o Windows precisa permitir em **cada cliente** (o programa não consegue mudar isto):
+
+1. BIOS/UEFI: *Wake on LAN* / *Power On By PCI-E* ligado (e *ErP/EuP* desligado).
+2. Gerenciador de Dispositivos > placa de rede > Gerenciamento de energia: *Permitir que
+   este dispositivo desperte o computador* e *Somente permitir pacote mágico*.
+3. Desligar o **Início Rápido** (Opções de energia > Escolher a função dos botões) ajuda
+   a acordar de *desligado*; de *hibernado* costuma funcionar sem isso.
+4. Cabo, não Wi-Fi.
+
+Se o PC não acordar, o programa não tem como saber: o pacote saiu (veja `Wake-on-LAN
+para ... pacote(s)` no log), mas o PC de destino o ignorou. Comece pela BIOS.
 
 ## Atualização automática
 

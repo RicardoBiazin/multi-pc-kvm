@@ -34,7 +34,9 @@ MODIFICADORES = ("nenhum", "shift", "ctrl")
 # Letra de cada acao (Ctrl+Alt+letra). Vazia = a acao fica sem atalho. Em teclado
 # com AltGr, Ctrl+Alt+letra pode digitar um caractere: troque a letra, ou desligue.
 TECLAS_PADRAO = {"alternar_troca": "M", "varias_maquinas": "K",
-                 "reconectar": "R", "bloquear_todos": "L"}
+                 "reconectar": "R", "bloquear_todos": "L",
+                 "desligar_todos": "D", "hibernar_todos": "H",
+                 "acordar_todos": "W"}
 
 PADRAO = {
     "troca_ligada": True,
@@ -54,6 +56,9 @@ PADRAO = {
     # momento calmo; "desligada": nem consulta o GitHub. Ver atualizacao.py.
     "atualizacao": "avisar",
     "teclas": dict(TECLAS_PADRAO),
+    # So' vale no servidor: ao mexer no mouse/teclado depois de um tempo parado (ou
+    # ao acordar), manda o Wake-on-LAN aos clientes que estao fora (ver wol.py).
+    "acordar_ao_mexer": True,
 }
 
 MODOS_DE_ATUALIZACAO = ("avisar", "automatica", "desligada")
@@ -110,8 +115,13 @@ ATALHOS = {
     0x4B: "varias_maquinas",   # K: a mesma entrada vai a todos os PCs
     0x52: "reconectar",        # R: atualiza as conexoes
     0x4C: "bloquear_todos",    # L, duas vezes: bloqueia a sessao de todos
+    0x44: "desligar_todos",    # D, duas vezes: desliga todos os PCs
+    0x48: "hibernar_todos",    # H, duas vezes: hiberna todos os PCs
+    0x57: "acordar_todos",     # W: manda o Wake-on-LAN aos que estao fora
 }
-DUPLO_TOQUE = 1.5  # s para o segundo Ctrl+Alt+L (bloquear nao pode ser acidental)
+# Acoes que perdem trabalho ou tiram o PC do ar: so' valem no SEGUNDO toque.
+ACOES_DE_DUPLO_TOQUE = ("bloquear_todos", "desligar_todos", "hibernar_todos")
+DUPLO_TOQUE = 1.5  # s entre os dois toques (nao pode ser acidental)
 
 
 class Atalhos:
@@ -119,7 +129,7 @@ class Atalhos:
 
     def __init__(self, relogio):
         self._relogio = relogio
-        self._primeiro_l = -1e9
+        self._primeiro_toque: dict[str, float] = {}  # acao -> quando foi o 1o
 
     def detectar(self, vk: int, down: bool, ctrl: bool, alt: bool,
                  shift: bool, mapa: dict | None = None) -> str | None:
@@ -127,13 +137,15 @@ class Atalhos:
         if not down or not (ctrl and alt) or shift:
             return None
         acao = (ATALHOS if mapa is None else mapa).get(vk)
-        if acao != "bloquear_todos":
+        if acao not in ACOES_DE_DUPLO_TOQUE:
             return acao
         agora = self._relogio()
-        if agora - self._primeiro_l <= DUPLO_TOQUE:
-            self._primeiro_l = -1e9
+        if agora - self._primeiro_toque.get(acao, -1e9) <= DUPLO_TOQUE:
+            self._primeiro_toque.pop(acao, None)
             return acao
-        self._primeiro_l = agora
+        # 1o toque: so' arma. Tocar OUTRA acao de duplo toque no meio nao vale como
+        # segundo toque desta (Ctrl+Alt+D e depois Ctrl+Alt+H nao desliga nada).
+        self._primeiro_toque = {acao: agora}
         return None
 
 
@@ -154,6 +166,7 @@ class Politica:
     desenhar_cursor: bool = False
     atualizacao: str = "avisar"
     teclas: dict = field(default_factory=lambda: dict(TECLAS_PADRAO))
+    acordar_ao_mexer: bool = True
 
     @classmethod
     def de_dict(cls, d: dict | None) -> "Politica":

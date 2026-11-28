@@ -624,6 +624,13 @@ def rodar_agente(cfg: dict) -> int:
         log.warning("nao consegui por o icone na bandeja", exc_info=True)
 
     config_visto = _mtime_do_config()
+    # O que ja' estava pedido no config antes de nascer este agente NUNCA roda: o
+    # agente renasce a cada bloqueio de tela, e repetir um "desligar todos" velho
+    # desligaria os PCs de novo.
+    try:
+        m.comando_visto = conf.id_do_comando(conf.carregar())
+    except Exception:
+        m.comando_visto = None
     proxima_leitura = time.monotonic() + INTERVALO_DO_CONFIG
     try:
         while True:
@@ -675,9 +682,22 @@ def _reler_audio(m, visto: float) -> float:
         if opcoes != dict(m.cfg.get("opcoes") or {}):
             log.info("opcoes da troca de PC mudaram no config.json; aplicando")
             m.opcoes(opcoes)
+        _obedecer_a_janela(m, cfg)
     except Exception:
         log.debug("nao consegui reler o audio do config.json", exc_info=True)
     return agora
+
+
+def _obedecer_a_janela(m, cfg: dict) -> None:
+    """A janela e' OUTRO processo e nao tem o motor: um botao dela ("desligar
+    todos") chega aqui pelo config.json (chave `comando`)."""
+    acao, id_ = conf.comando_pendente(cfg, getattr(m, "comando_visto", None))
+    if not acao:
+        return
+    m.comando_visto = id_
+    log.warning("a janela pediu: %s", acao)
+    if not m.executar_acao(acao):
+        log.warning("o motor nao esta' no ar: %s nao foi feito", acao)
 
 
 def tirar_da_bandeja(icone) -> None:

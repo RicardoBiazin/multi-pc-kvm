@@ -80,8 +80,8 @@ def conferir_o_proprio_pacote() -> str:
 MODULOS_DO_PROGRAMA = (
     "alvo", "arquivos", "atualizacao", "audio", "aviso", "bandeja", "borda", "cliente", "cursor_virtual", "politica",
     "clipboard_win", "configuracao", "contador", "descoberta", "diagnostico",
-    "entrada_win", "interface", "layout", "motor", "protocolo", "redes",
-    "relatorio", "servico", "servidor", "sessao_win", "tema",
+    "energia", "entrada_win", "interface", "layout", "motor", "protocolo", "redes",
+    "relatorio", "servico", "servidor", "sessao_win", "tema", "wol",
 )
 
 
@@ -110,6 +110,15 @@ def conferir_pacote() -> int:
         if sys.stderr:
             sys.stderr.write(erro)
         return 4
+
+
+def precarregar_modulos() -> None:
+    """Importa, na thread principal, o que as threads de partida vao precisar."""
+    import descoberta  # noqa: F401
+    import diagnostico  # noqa: F401
+    import motor  # noqa: F401
+    import redes  # noqa: F401
+    import servico  # noqa: F401
 
 
 def diagnostico_de_partida(cfg: dict, log) -> None:
@@ -236,6 +245,15 @@ def main() -> int:
         # em 27/11/2026: ~10 s). O diagnostico so' escreve no log -- consulta
         # rede publica e processos, que levou ate' 4 s -- e nao pode ficar no
         # caminho: roda ao lado, e o agente conecta enquanto ele termina.
+        #
+        # ANTES de a thread nascer, a principal importa tudo o que as duas vao
+        # usar. Duas threads importando ao mesmo tempo (a do diagnostico: redes ->
+        # dataclasses -> typing; a principal: motor -> layout -> dataclasses) caem
+        # numa corrida do importador e uma delas ve' `typing` pela metade:
+        # "partially initialized module 'typing' ... no attribute 'ClassVar'". Foi
+        # isso que matou o agente na v2.7.0 e, duas vezes seguidas, ao acordar o
+        # PC em 28/11/2026 -- eu havia culpado o reaproveitamento da extracao.
+        precarregar_modulos()
         threading.Thread(target=diagnostico_de_partida, args=(cfg, log),
                          name="diagnostico", daemon=True).start()
     else:

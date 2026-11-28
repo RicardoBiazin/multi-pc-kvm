@@ -529,6 +529,27 @@ def bloquear_estacao() -> bool:
     return bool(user32.LockWorkStation())
 
 
+class _LASTINPUTINFO(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.UINT), ("dwTime", wintypes.DWORD)]
+
+
+def segundos_ocioso() -> float | None:
+    """Ha' quantos segundos ninguem mexe no mouse/teclado desta sessao.
+
+    None se o Windows nao disse (o que vale para quem chama e' "nao sei": nunca
+    tratar como ocioso). A subtracao e' em 32 bits: o relogio de ticks da' a volta
+    a cada 49 dias.
+    """
+    info = _LASTINPUTINFO()
+    info.cbSize = ctypes.sizeof(_LASTINPUTINFO)
+    try:
+        if not user32.GetLastInputInfo(ctypes.byref(info)):
+            return None
+        return ((kernel32.GetTickCount() - info.dwTime) & 0xFFFFFFFF) / 1000.0
+    except Exception:
+        return None
+
+
 def injecao_funciona() -> tuple[bool, str]:
     """Confere se SendInput realmente move o cursor desta maquina.
 

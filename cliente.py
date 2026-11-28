@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import logging
 import queue
+import socket
 import threading
 import time
 
@@ -29,10 +30,12 @@ import clipboard_win
 import configuracao as conf
 import cursor_virtual
 import descoberta
+import energia
 import entrada_win as ew
 import layout as lay
 import politica as pol
 import protocolo
+import redes
 
 log = logging.getLogger("cliente")
 
@@ -124,6 +127,29 @@ class Cliente:
             log.info("reconexao pedida: fechando a conexao com o servidor")
             conn.fechar("reconexao pedida")
 
+    def _energia_do_servidor(self, acao: str) -> None:
+        """Desligar/hibernar/cancelar, a pedido do servidor. Em outra thread: o
+        shutdown.exe demora, e este laco e' o que le' a conexao."""
+        feitas = {"desligar": ("desligando", energia.desligar),
+                  "hibernar": ("hibernando", energia.hibernar),
+                  "cancelar": ("cancelando o desligamento de", energia.cancelar)}
+        if acao not in feitas:
+            log.debug("acao de energia desconhecida: %r", acao)
+            return
+        verbo, funcao = feitas[acao]
+        log.warning("o servidor pediu: %s este PC", verbo)
+
+        def rodar() -> None:
+            ok, texto = funcao()
+            if not ok:
+                log.warning("o Windows recusou (%s): %s", acao, texto)
+        threading.Thread(target=rodar, name=f"energia-{acao}", daemon=True).start()
+
+    def executar_acao(self, nome: str, origem: str = "") -> None:
+        """Pede ao servidor uma acao (desligar todos, acordar...): quem executa
+        e' ele, e o clique de uma janela vale como o atalho no teclado."""
+        self.enfileirar({"t": "atalho", "acao": nome})
+
     def ouvir(self, fontes) -> None:
         """Muda de quais PCs se toca o som. O servidor repassa o pedido a elas."""
         self._ouvir = sorted(set(fontes))
@@ -198,8 +224,10 @@ class Cliente:
                 return
             destino = (servidor.ip, self.cfg["porta"])
             apresentacao = {"papel": "cliente", "nome": self.eu,
+                            "host": socket.gethostname(),
                             "tela": [self.largura, self.altura],
-                            "monitores": self.monitores}
+                            "monitores": self.monitores,
+                            "macs": redes.macs_das_placas()}
             try:
                 try:
                     conn, _ = protocolo.conectar(
@@ -427,6 +455,9 @@ class Cliente:
             return
         if tipo == "reconectar":
             conn.fechar("o servidor pediu para reconectar")
+            return
+        if tipo == "energia":
+            self._energia_do_servidor(str(msg.get("acao") or ""))
             return
         if tipo == "comando":
             # Resposta ao nosso 'assumir': o teclado e o mouse daqui passam (ou

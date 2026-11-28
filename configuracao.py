@@ -14,6 +14,8 @@ import pathlib
 import secrets
 import socket
 import sys
+import time
+import uuid
 
 # Nome de EXIBICAO: janela, bandeja, rodape, relatorio, regra de firewall.
 APP = "Multi PC - KVM"
@@ -28,7 +30,7 @@ APP_ARQUIVO = "MultiPC-KVM"
 APP_ANTIGO = "2pc_1Kit"
 # Fonte unica da versao: janela, log, relatorio e o anuncio na rede leem daqui.
 # O `empacotar.py` tambem gera o versao.txt do executavel a partir dela.
-VERSAO = "2.7.2"
+VERSAO = "2.8.0"
 AUTOR = "Ricardo Biazin"
 LINKEDIN = "https://www.linkedin.com/in/ricardo-biazin/"
 
@@ -269,10 +271,27 @@ def carregar() -> dict:
     return cfg
 
 
+def _com_macs_do_arquivo(gravavel: dict, caminho: pathlib.Path) -> dict:
+    """Mantem os MACs do Wake-on-LAN que o servidor aprendeu.
+
+    Quem aprende e' o agente; a janela salva o config INTEIRO a partir do que
+    leu ao abrir, e sem isto apagaria os MACs -- e sem MAC nao ha' como acordar um
+    PC que ja' desligou.
+    """
+    try:
+        no_arquivo = json.loads(caminho.read_text(encoding="utf-8")).get("macs")
+    except (OSError, ValueError, AttributeError):
+        return gravavel
+    if isinstance(no_arquivo, dict) and no_arquivo:
+        gravavel["macs"] = {**(gravavel.get("macs") or {}), **no_arquivo}
+    return gravavel
+
+
 def salvar(cfg: dict) -> pathlib.Path:
     caminho = caminho_config()
     caminho.parent.mkdir(parents=True, exist_ok=True)
-    gravavel = {k: v for k, v in cfg.items() if k != "capturar"}
+    gravavel = _com_macs_do_arquivo(
+        {k: v for k, v in cfg.items() if k != "capturar"}, caminho)
     caminho.write_text(json.dumps(gravavel, indent=2, ensure_ascii=False),
                        encoding="utf-8")
     _apos_gravar(caminho)
@@ -298,6 +317,44 @@ def gravar_chave(chave: str, valor) -> None:
     _apos_gravar(caminho)
 
 
+# Pedidos que a janela faz ao agente (outro processo) pelo config.json: so' estes,
+# e so' se frescos. Um pedido velho que sobrou no arquivo nunca pode rodar.
+ACOES_DA_JANELA = ("desligar_todos", "hibernar_todos", "acordar_todos",
+                   "cancelar_desligamento", "bloquear_todos")
+VALIDADE_DO_COMANDO = 30.0  # s
+
+
+def id_do_comando(cfg: dict) -> str | None:
+    c = cfg.get("comando")
+    return str(c.get("id")) if isinstance(c, dict) and c.get("id") else None
+
+
+def comando_pendente(cfg: dict, visto: str | None,
+                     agora: float | None = None) -> tuple[str, str | None]:
+    """(acao, id) do pedido da janela ainda nao atendido; ("", None) se nao ha'."""
+    c = cfg.get("comando")
+    if not isinstance(c, dict):
+        return "", None
+    id_ = id_do_comando(cfg)
+    acao = str(c.get("acao") or "")
+    try:
+        idade = (time.time() if agora is None else agora) - float(c.get("quando"))
+    except (TypeError, ValueError):
+        return "", None
+    if id_ is None or id_ == visto or acao not in ACOES_DA_JANELA \
+            or not (-5.0 <= idade <= VALIDADE_DO_COMANDO):
+        return "", None
+    return acao, id_
+
+
+def pedir_acao(acao: str) -> None:
+    """A janela pede `acao` ao agente: grava no config.json, e ele le' em ate' 2 s."""
+    if acao not in ACOES_DA_JANELA:
+        raise ValueError(f"acao desconhecida: {acao!r}")
+    gravar_chave("comando", {"acao": acao, "quando": time.time(),
+                             "id": uuid.uuid4().hex})
+
+
 def gravar_ao_lado_do_executavel(cfg: dict) -> pathlib.Path:
     """Grava o config.json na pasta do executavel e passa a usar so' ele.
 
@@ -311,7 +368,8 @@ def gravar_ao_lado_do_executavel(cfg: dict) -> pathlib.Path:
     herdaria a da pasta, legivel por qualquer usuario.
     """
     destino = pasta_do_executavel() / "config.json"
-    gravavel = {k: v for k, v in cfg.items() if k != "capturar"}
+    gravavel = _com_macs_do_arquivo(
+        {k: v for k, v in cfg.items() if k != "capturar"}, destino)
     destino.write_text(json.dumps(gravavel, indent=2, ensure_ascii=False),
                        encoding="utf-8")
     _apos_gravar(destino)

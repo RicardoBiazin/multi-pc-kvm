@@ -195,6 +195,15 @@ class Motor:
         else:
             self.papel.reconectar()
 
+    def executar_acao(self, nome: str) -> bool:
+        """Roda uma acao de atalho (desligar todos, hibernar, acordar...) como se
+        o atalho tivesse sido apertado. False se o motor nao esta' neste processo:
+        quem chama manda o pedido ao agente pelo config (`pedir_ao_agente`)."""
+        if self.papel is None or not self.ativo():
+            return False
+        self.papel.executar_acao(nome)
+        return True
+
     def volume(self, valor: float) -> None:
         self.cfg["volume_audio"] = int(round(valor * 100))
         if self.papel is not None:
@@ -222,6 +231,7 @@ class Motor:
         if pc_servidor is not None and pc_servidor.nome == cfg["este_pc"]:
             servidor_novo = servidor.Servidor(cfg, self.parada)
             servidor_novo.controle.ao_trocar = self.ao_trocar
+            servidor_novo.persistir = conf.gravar_chave  # MACs do Wake-on-LAN
             # A contagem de uso mora no servidor: e' o unico ponto que sabe o
             # destino de cada tecla e de cada clique (ver contador.py).
             self.contador = contador.Contador(

@@ -842,23 +842,28 @@ def teste_politica_da_troca() -> None:
     # -- seguranca opcional ----------------------------------------------------
     resolver_ok = lambda ip: ("pc-esq.casa.lan", [], [ip])
     checar("DNS reverso confere pelo primeiro rotulo, sem maiuscula",
-           srvmod.dns_reverso_confere("10.0.0.1", "PC-esq", resolver_ok))
-    checar("DNS reverso de outro nome nao confere",
-           not srvmod.dns_reverso_confere("10.0.0.1", "PC-dir", resolver_ok))
+           srvmod.dns_reverso_confere("10.0.0.1", "PC-esq", resolver_ok) == "confere")
+    checar("DNS reverso de outro nome e' 'diferente' (so' isto recusa)",
+           srvmod.dns_reverso_confere("10.0.0.1", "PC-dir", resolver_ok) == "diferente")
+    checar("o nome de rede que o cliente informa tambem vale (BIAZIN-PC-ESQ != PC-esq)",
+           srvmod.dns_reverso_confere("10.0.0.1", "PC-esq", lambda ip: ("biazin-pc-esq.lan", [], [ip]),
+                                      host="BIAZIN-PC-ESQ") == "confere"
+           and srvmod.dns_reverso_confere("10.0.0.1", "PC-esq",
+                                          lambda ip: ("biazin-pc-esq.lan", [], [ip])) == "diferente")
 
     def sem_dns(ip):
         raise OSError("sem reverso")
 
-    checar("sem DNS reverso, nao confere",
-           not srvmod.dns_reverso_confere("10.0.0.1", "PC-esq", sem_dns))
+    checar("sem DNS reverso: 'sem resposta' (aceita; recusar trancou a esquerda em 28/11)",
+           srvmod.dns_reverso_confere("10.0.0.1", "PC-esq", sem_dns) == "sem resposta")
 
     def lento(ip):
         time.sleep(1.0)
         return ("pc-esq", [], [ip])
 
     t0 = time.monotonic()
-    checar("DNS lento estoura o prazo e nao confere",
-           not srvmod.dns_reverso_confere("10.0.0.1", "PC-esq", lento, prazo=0.2)
+    checar("DNS lento estoura o prazo e fica 'sem resposta'",
+           srvmod.dns_reverso_confere("10.0.0.1", "PC-esq", lento, prazo=0.2) == "sem resposta"
            and time.monotonic() - t0 < 0.9)
     checar("IP de fora das sub-redes nao e' da mesma sub-rede",
            not srvmod.ip_na_mesma_subrede("8.8.8.8"))
@@ -4003,6 +4008,384 @@ def teste_sair_da_bandeja_para_de_verdade() -> None:
            len(dica) <= 127, f"{len(dica)} caracteres")
 
 
+def teste_desligar_hibernar_acordar() -> None:
+    """Desligar/hibernar todos os PCs e o Wake-on-LAN (v2.8.0)."""
+    print("desligar, hibernar e acordar os PCs")
+    import tempfile
+    import energia
+    import servidor as srvmod
+    import wol
+
+    # -- wol.py: o pacote magico ------------------------------------------------
+    checar("MAC aceita ':' '-' e '.' e vira A-B-C",
+           wol.normalizar_mac("aa:bb:cc:dd:ee:01") == "AA-BB-CC-DD-EE-01"
+           and wol.normalizar_mac("AA-BB-CC-DD-EE-01") == "AA-BB-CC-DD-EE-01"
+           and wol.normalizar_mac("aabb.ccdd.ee01") == "AA-BB-CC-DD-EE-01")
+    checar("MAC zerado, de difusao ou curto e' recusado",
+           wol.normalizar_mac("00:00:00:00:00:00") is None
+           and wol.normalizar_mac("ff:ff:ff:ff:ff:ff") is None
+           and wol.normalizar_mac("aa:bb") is None and wol.normalizar_mac(None) is None)
+    pacote = wol.pacote_magico("aa:bb:cc:dd:ee:01")
+    checar("pacote magico: 6x FF + 16x MAC = 102 bytes",
+           len(pacote) == 102 and pacote[:6] == b"\xff" * 6
+           and pacote[6:12] == bytes.fromhex("aabbccddee01")
+           and pacote[6:] == bytes.fromhex("aabbccddee01") * 16)
+
+    class Placa:
+        def __init__(self, ip, broadcast):
+            self.ip, self.broadcast = ip, broadcast
+
+    class SocketFalso:
+        enviados: list = []
+        ligados: list = []
+
+        def __init__(self, *a):
+            pass
+
+        def setsockopt(self, *a):
+            pass
+
+        def bind(self, endereco):
+            SocketFalso.ligados.append(endereco[0])
+
+        def sendto(self, dados, destino):
+            SocketFalso.enviados.append((dados, destino))
+
+        def close(self):
+            pass
+
+    n = wol.enviar(["aa:bb:cc:dd:ee:01"], [Placa("192.168.0.25", "192.168.0.255")],
+                   SocketFalso, lambda s: None)
+    portas = {d[1] for _, d in SocketFalso.enviados}
+    alvos = {d[0] for _, d in SocketFalso.enviados}
+    checar("wol.enviar: portas 9 e 7, por difusao da rede e a geral",
+           portas == {9, 7} and alvos == {"192.168.0.255", "255.255.255.255"}
+           and n == len(SocketFalso.enviados) > 0, str(n))
+    checar("sai pela placa certa (bind no IP dela), nao pela rota padrao",
+           set(SocketFalso.ligados) == {"192.168.0.25"})
+    checar("sem MAC valido, nada sai",
+           wol.enviar(["lixo"], [Placa("1.1.1.1", "1.1.1.255")], SocketFalso,
+                      lambda s: None) == 0)
+    checar("sem placa, nada sai",
+           wol.enviar(["aa:bb:cc:dd:ee:01"], [], SocketFalso, lambda s: None) == 0)
+
+    # -- energia.py: shutdown.exe -----------------------------------------------
+    chamadas: list = []
+    codigo = [0]
+
+    def rodar(*cmd):
+        chamadas.append(cmd)
+        return codigo[0], "saida"
+
+    ok, _ = energia.desligar(20, rodar)
+    checar("desligar: shutdown /s /t 20",
+           ok and chamadas[-1][:4] == ("shutdown.exe", "/s", "/t", "20"), str(chamadas[-1]))
+    ok, _ = energia.hibernar(rodar)
+    checar("hibernar: shutdown /h", ok and chamadas[-1] == ("shutdown.exe", "/h"))
+    ok, _ = energia.cancelar(rodar)
+    checar("cancelar: shutdown /a", ok and chamadas[-1] == ("shutdown.exe", "/a"))
+    codigo[0] = 1
+    ok, texto = energia.hibernar(rodar)
+    checar("hibernar com falha diz como ligar a hibernacao",
+           not ok and "powercfg /hibernate on" in texto)
+
+    # -- atalhos: Ctrl+Alt+D / H (2x) e W ------------------------------------
+    t = [0.0]
+    a = pol.Atalhos(lambda: t[0])
+    D, H, W = 0x44, 0x48, 0x57
+    checar("Ctrl+Alt+D uma vez nao desliga nada",
+           a.detectar(D, True, True, True, False) is None)
+    t[0] = 1.0
+    checar("a segunda em 1,5 s desliga todos",
+           a.detectar(D, True, True, True, False) == "desligar_todos")
+    t[0] = 1.1
+    checar("Ctrl+Alt+H uma vez nao hiberna",
+           a.detectar(H, True, True, True, False) is None)
+    t[0] = 1.2
+    checar("D depois de H nao conta como segundo toque do H",
+           a.detectar(D, True, True, True, False) is None
+           and a.detectar(H, True, True, True, False) is None)
+    t[0] = 1.5
+    checar("o segundo H hiberna todos",
+           a.detectar(H, True, True, True, False) == "hibernar_todos")
+    checar("Ctrl+Alt+W age de primeira (so' manda um pacote)",
+           a.detectar(W, True, True, True, False) == "acordar_todos")
+    checar("as letras D H W estao nas teclas padrao",
+           pol.TECLAS_PADRAO["desligar_todos"] == "D"
+           and pol.TECLAS_PADRAO["hibernar_todos"] == "H"
+           and pol.TECLAS_PADRAO["acordar_todos"] == "W")
+    checar("acordar_ao_mexer vem ligado e NAO e' repassado aos clientes",
+           pol.Politica().acordar_ao_mexer is True
+           and "acordar_ao_mexer" not in pol.Politica().para_clientes())
+
+    # -- o servidor --------------------------------------------------------------
+    class EnergiaFalsa:
+        feitas: list = []
+        PRAZO_DE_DESLIGAR = 20
+
+        @staticmethod
+        def desligar(*a):
+            EnergiaFalsa.feitas.append("desligar")
+            return True, ""
+
+        @staticmethod
+        def hibernar(*a):
+            EnergiaFalsa.feitas.append("hibernar")
+            return True, ""
+
+        @staticmethod
+        def cancelar(*a):
+            EnergiaFalsa.feitas.append("cancelar")
+            return True, ""
+
+    class WolFalso:
+        envios: list = []
+        normalizar_mac = staticmethod(wol.normalizar_mac)
+
+        @staticmethod
+        def enviar(macs, *a, **k):
+            WolFalso.envios.append(list(macs))
+            return 6 * len(macs)
+
+    def novo_servidor():
+        s = object.__new__(srvmod.Servidor)
+        s.eu = "SRV"
+        s.cfg = {"macs": {}}
+        s.layout = lay.Layout([lay.PC("SRV", "10.0.0.1", 2, 1, True),
+                               lay.PC("esq", "10.0.0.2", 1, 1),
+                               lay.PC("dir", "10.0.0.3", 3, 1)])
+        s.politica = pol.Politica()
+        s.parar = threading.Event()
+        s._lock = threading.Lock()
+        s.clientes = {}
+        s._avisos = {}
+        s._wol_em = -1e9
+        s._energia, s._wol = EnergiaFalsa, WolFalso
+        gravados: list = []
+        s.persistir = lambda chave, valor: gravados.append((chave, valor))
+        s.gravados = gravados
+        difundidos: list = []
+        s.difundir = lambda msg, excluir="": difundidos.append(msg)
+        s.difundidos = difundidos
+        avisos: list = []
+        s.avisar = avisos.append
+        s.avisos = avisos
+        return s
+
+    srv = novo_servidor()
+    srv.executar_acao("desligar_todos", "esq")
+    checar("desligar todos: manda aos clientes e desliga este PC",
+           srv.difundidos == [{"t": "energia", "acao": "desligar"}]
+           and EnergiaFalsa.feitas == ["desligar"], str(srv.difundidos))
+    checar("e avisa na bandeja como desistir", "Cancelar desligamento" in srv.avisos[-1])
+    srv.executar_acao("cancelar_desligamento")
+    checar("cancelar: avisa os clientes e roda shutdown /a aqui",
+           srv.difundidos[-1] == {"t": "energia", "acao": "cancelar"}
+           and EnergiaFalsa.feitas[-1] == "cancelar")
+    espera_real = srvmod.ESPERA_ANTES_DE_HIBERNAR
+    srvmod.ESPERA_ANTES_DE_HIBERNAR = 0.05
+    try:
+        EnergiaFalsa.feitas.clear()
+        srv.executar_acao("hibernar_todos")
+        checar("hibernar todos: a ordem sai ANTES de este PC cair",
+               srv.difundidos[-1] == {"t": "energia", "acao": "hibernar"}
+               and EnergiaFalsa.feitas == [])
+        for _ in range(100):
+            if EnergiaFalsa.feitas:
+                break
+            time.sleep(0.02)
+        checar("e depois este PC hiberna", EnergiaFalsa.feitas == ["hibernar"])
+    finally:
+        srvmod.ESPERA_ANTES_DE_HIBERNAR = espera_real
+
+    # MACs: aprendidos na conexao e gravados so' quando mudam
+    srv._aprender_macs("esq", ["aa:bb:cc:dd:ee:01", "lixo", "AA-BB-CC-DD-EE-01"])
+    checar("o MAC do cliente e' guardado, normalizado e sem repeticao",
+           srv.macs_de("esq") == ["AA-BB-CC-DD-EE-01"], str(srv.cfg))
+    checar("e gravado no config.json",
+           srv.gravados == [("macs", {"esq": ["AA-BB-CC-DD-EE-01"]})], str(srv.gravados))
+    srv._aprender_macs("esq", ["aa:bb:cc:dd:ee:01"])
+    checar("o mesmo MAC de novo nao regrava", len(srv.gravados) == 1)
+    srv._aprender_macs("esq", [])
+    checar("cliente sem MAC nao apaga o que ja' se sabia",
+           srv.macs_de("esq") == ["AA-BB-CC-DD-EE-01"])
+
+    # Acordar: so' quem esta' FORA e tem MAC
+    WolFalso.envios.clear()
+    checar("acordar com todos conectados nao manda nada",
+           (srv.clientes.update({"esq": object(), "dir": object()}) or
+            srv.acordar_ausentes("teste", forcar=True)) == 0 and WolFalso.envios == [])
+    srv.clientes.clear()
+    n = srv.acordar_ausentes("teste", forcar=True, avisar=True)
+    checar("so' o PC fora COM MAC recebe o pacote ('dir' nao tem)",
+           n == 1 and WolFalso.envios == [["AA-BB-CC-DD-EE-01"]], str(WolFalso.envios))
+    checar("o que nao tem MAC e' dito no aviso", "Acordando esq" in srv.avisos[-1])
+    n = srv.acordar_ausentes("de novo")
+    checar("o automatico respeita o intervalo minimo entre envios",
+           n == 0 and len(WolFalso.envios) == 1)
+    n = srv.acordar_ausentes("pedido", forcar=True)
+    checar("o pedido do usuario ignora o intervalo", n == 1 and len(WolFalso.envios) == 2)
+    srv.clientes["esq"] = object()
+    srv.avisos.clear()
+    srv.acordar_ausentes("pedido", forcar=True, avisar=True)
+    checar("'dir' fora e sem MAC: avisa que nao sabe o MAC",
+           srv.avisos and "dir" in srv.avisos[-1], str(srv.avisos))
+
+    # O vigia: ao subir, ao voltar de um tempo parado, ao acordar do sono
+    srv = novo_servidor()
+    srv._aprender_macs("esq", ["aa:bb:cc:dd:ee:01"])
+    ocioso = [0.0]
+    ocioso_real, ciclo_real = srvmod.ew.segundos_ocioso, srvmod.CICLO_DO_ACORDAR
+    espera_real = srvmod.ESPERA_DO_PRIMEIRO_WOL
+    tempo_real = srvmod.time
+
+    class RelogioFalso:
+        salto = 0.0
+        monotonic = staticmethod(time.monotonic)
+        sleep = staticmethod(time.sleep)
+
+        @staticmethod
+        def time():
+            return tempo_real.time() + RelogioFalso.salto
+
+    def esperar(qtd: int, segundos: float = 3.0) -> bool:
+        fim = time.monotonic() + segundos
+        while time.monotonic() < fim:
+            if len(WolFalso.envios) >= qtd:
+                return True
+            time.sleep(0.02)
+        return False
+
+    srvmod.ew.segundos_ocioso = lambda: ocioso[0]
+    srvmod.CICLO_DO_ACORDAR, srvmod.ESPERA_DO_PRIMEIRO_WOL = 0.02, 0.0
+    srvmod.time = RelogioFalso
+    WolFalso.envios.clear()
+    vigia = threading.Thread(target=srv._vigiar_acordar, daemon=True)
+    try:
+        vigia.start()
+        checar("ao subir, acorda quem esta' fora", esperar(1))
+        srv._wol_em = -1e9
+        ocioso[0] = 200.0
+        time.sleep(0.15)
+        ocioso[0] = 0.5
+        checar("mexer no mouse depois de parado acorda quem esta' fora", esperar(2))
+        ocioso[0] = 300.0
+        time.sleep(0.15)
+        ocioso[0] = 0.5
+        time.sleep(0.3)
+        checar("e nao repete antes do intervalo minimo", len(WolFalso.envios) == 2,
+               str(len(WolFalso.envios)))
+        srv._wol_em = -1e9
+        RelogioFalso.salto = 100.0   # o relogio andou 100 s num ciclo: o PC dormiu
+        checar("acordar do sono (o relogio pula) tambem acorda", esperar(3))
+        srv._wol_em = -1e9
+        srv.politica.atualizar({"acordar_ao_mexer": False})
+        ocioso[0] = 200.0
+        time.sleep(0.15)
+        ocioso[0] = 0.5
+        time.sleep(0.3)
+        checar("com a opcao desligada, nada e' mandado", len(WolFalso.envios) == 3)
+    finally:
+        srv.parar.set()
+        vigia.join(2)
+        srvmod.time = tempo_real
+        srvmod.ew.segundos_ocioso = ocioso_real
+        srvmod.CICLO_DO_ACORDAR, srvmod.ESPERA_DO_PRIMEIRO_WOL = ciclo_real, espera_real
+    checar("o vigia termina com o servidor", not vigia.is_alive())
+
+    # -- o cliente obedece ----------------------------------------------------------
+    class ConnFalsa:
+        def fechar(self, motivo=""):
+            pass
+
+    cli = cliente_falso([], [])
+    feitas: list = []
+    reais = cliente.energia.desligar, cliente.energia.hibernar, cliente.energia.cancelar
+    cliente.energia.desligar = lambda *a: feitas.append("desligar") or (True, "")
+    cliente.energia.hibernar = lambda *a: feitas.append("hibernar") or (True, "")
+    cliente.energia.cancelar = lambda *a: feitas.append("cancelar") or (True, "")
+    try:
+        for acao in ("desligar", "hibernar", "cancelar", "lixo"):
+            cli._aplicar(ConnFalsa(), None, {"t": "energia", "acao": acao})
+        for _ in range(100):
+            if len(feitas) >= 3:
+                break
+            time.sleep(0.02)
+    finally:
+        cliente.energia.desligar, cliente.energia.hibernar, cliente.energia.cancelar = reais
+    checar("o cliente desliga, hiberna e cancela quando o servidor manda; ignora o resto",
+           sorted(feitas) == ["cancelar", "desligar", "hibernar"], str(feitas))
+    enviados: list = []
+    cli = cliente_falso(enviados, [])
+    cli.executar_acao("hibernar_todos")
+    checar("botao no cliente: pede ao servidor, que executa",
+           enviados == [{"t": "atalho", "acao": "hibernar_todos"}], str(enviados))
+
+    # -- janela -> agente pelo config.json -------------------------------------
+    agora = 1000.0
+    cmd = {"acao": "desligar_todos", "quando": agora, "id": "abc"}
+    checar("pedido fresco e novo e' atendido",
+           conf.comando_pendente({"comando": cmd}, None, agora + 3) == ("desligar_todos", "abc"))
+    checar("o mesmo pedido nao roda duas vezes",
+           conf.comando_pendente({"comando": cmd}, "abc", agora + 3) == ("", None))
+    checar("pedido VELHO que sobrou no arquivo nunca roda (agente renasce)",
+           conf.comando_pendente({"comando": cmd}, None, agora + 31) == ("", None))
+    checar("pedido do futuro distante tambem nao",
+           conf.comando_pendente({"comando": cmd}, None, agora - 60) == ("", None))
+    checar("acao fora da lista nao roda",
+           conf.comando_pendente({"comando": {**cmd, "acao": "format_c"}}, None, agora) == ("", None)
+           and conf.comando_pendente({"comando": {**cmd, "acao": "reconectar"}}, None, agora) == ("", None))
+    checar("lixo no lugar do pedido nao quebra",
+           conf.comando_pendente({"comando": "x"}, None) == ("", None)
+           and conf.comando_pendente({"comando": {"acao": "desligar_todos"}}, None) == ("", None)
+           and conf.comando_pendente({}, None) == ("", None))
+    gravados: list = []
+    gravar_real = conf.gravar_chave
+    conf.gravar_chave = lambda k, v: gravados.append((k, v))
+    try:
+        conf.pedir_acao("hibernar_todos")
+        conf.pedir_acao("hibernar_todos")
+        try:
+            conf.pedir_acao("rm -rf")
+            recusou = False
+        except ValueError:
+            recusou = True
+    finally:
+        conf.gravar_chave = gravar_real
+    checar("a janela grava o pedido com id novo a cada clique",
+           len(gravados) == 2 and gravados[0][0] == "comando"
+           and gravados[0][1]["acao"] == "hibernar_todos"
+           and gravados[0][1]["id"] != gravados[1][1]["id"]
+           and conf.comando_pendente({"comando": gravados[1][1]}, None)[0] == "hibernar_todos")
+    checar("e recusa acao desconhecida", recusou)
+
+    class MotorFalso:
+        def __init__(self):
+            self.cfg, self.feitas, self.visto = {}, [], None
+
+        def executar_acao(self, nome):
+            self.feitas.append(nome)
+            return True
+
+    import servico
+    m = MotorFalso()
+    pedido = {"comando": {"acao": "acordar_todos", "quando": time.time(), "id": "x1"}}
+    servico._obedecer_a_janela(m, pedido)
+    servico._obedecer_a_janela(m, pedido)
+    checar("o agente executa o pedido da janela uma vez so'", m.feitas == ["acordar_todos"])
+
+    # -- salvar pela janela nao apaga os MACs que o agente aprendeu ----------------
+    with tempfile.TemporaryDirectory() as pasta:
+        arq = pathlib.Path(pasta) / "config.json"
+        arq.write_text('{"macs": {"esq": ["AA-BB-CC-DD-EE-01"]}}', encoding="utf-8")
+        gravavel = conf._com_macs_do_arquivo({"porta": 1}, arq)
+        checar("salvar o config inteiro preserva os MACs do arquivo",
+               gravavel["macs"] == {"esq": ["AA-BB-CC-DD-EE-01"]} and gravavel["porta"] == 1)
+        checar("sem arquivo, nada muda",
+               conf._com_macs_do_arquivo({"porta": 1}, pathlib.Path(pasta) / "nao.json")
+               == {"porta": 1})
+
+
 def teste_supervisor_morre_com_o_pai() -> None:
     """Parar a tarefa tem de parar o programa.
 
@@ -4111,6 +4494,7 @@ def main() -> int:
     teste_arquivo_do_explorer_lido_pelo_usuario()
     teste_sair_da_bandeja_para_de_verdade()
     teste_supervisor_morre_com_o_pai()
+    teste_desligar_hibernar_acordar()
     print()
     if falhas:
         print(f"{len(falhas)} FALHA(S): {', '.join(falhas)}")

@@ -128,6 +128,7 @@ class Placa:
     # "vEthernet (...)" de um switch EXTERNO do Hyper-V: a placa fisica fica
     # presa ao switch e o IP do PC mora nele. Parece virtual e e' a rede real.
     hyperv_externa: bool = False
+    mac: str = ""      # "AA-BB-CC-DD-EE-FF"; vazio se o Windows nao informar
 
     @property
     def broadcast(self) -> str:
@@ -150,6 +151,26 @@ class Placa:
         if self.tipo in ("cabo", "Wi-Fi") and self.tipo.lower() not in detalhe.lower():
             detalhe = f"{detalhe} -- {self.tipo}"
         return f"{self.ip} ({detalhe})"
+
+
+def _mac_de(a) -> str:
+    tamanho = int(a.PhysicalAddressLength)
+    if tamanho != 6:
+        return ""  # loopback, tuneis: nao tem MAC de 6 bytes
+    return "-".join(f"{b:02X}" for b in a.PhysicalAddress[:6])
+
+
+def macs_das_placas() -> list[str]:
+    """MACs das placas reais ativas: o que o servidor guarda para acordar este PC.
+
+    O servidor aprende o MAC de cada cliente quando ele conecta; com o cliente
+    desligado ou hibernado ja' e' tarde para perguntar.
+    """
+    vistos: list[str] = []
+    for placa in listar():
+        if placa.mac and placa.mac not in vistos:
+            vistos.append(placa.mac)
+    return vistos
 
 
 def _ipv4_de(endereco: SOCKET_ADDRESS) -> str | None:
@@ -240,7 +261,7 @@ def listar(so_reais: bool = True) -> list[Placa]:
                         descricao=descricao,
                         tipo=NOMES_DE_TIPO.get(a.IfType, f"tipo {a.IfType}"),
                         virtual=virtual, indice=a.IfIndex,
-                        hyperv_externa=externa))
+                        hyperv_externa=externa, mac=_mac_de(a)))
                 unicast = u.Next if u.Next else None
         adaptador = a.Next if a.Next else None
 

@@ -212,6 +212,13 @@ def criar(ao_abrir, ao_sair, motor, acoes: bool = True, titulo: str = "",
         itens.append(pystray.MenuItem(
             lambda _i: _com_atalho("Atualizar conexoes", motor, "reconectar"),
             lambda _i: motor.atualizar_conexoes()))
+        itens.append(pystray.MenuItem(
+            lambda _i: _com_atalho("Acordar os PCs que estao fora", motor,
+                                   "acordar_todos"),
+            lambda _i: motor.executar_acao("acordar_todos")))
+        itens.append(pystray.MenuItem(
+            "Cancelar desligamento",
+            lambda _i: motor.executar_acao("cancelar_desligamento")))
         itens.append(pystray.MenuItem("Ouvir o audio de", pystray.Menu(
             lambda: _itens_de_audio(pystray, motor))))
         itens.append(pystray.MenuItem(
