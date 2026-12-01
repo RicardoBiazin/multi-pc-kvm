@@ -630,6 +630,10 @@ python teste_injecao.py   # digitação e mouse no PC cliente (precisa dos 2 PCs
 for um desktop interativo — o Windows recusa `SetCursorPos`/`SendInput` nessas
 condições.
 
+## Agente em Rust (experimento)
+
+Em [`rust/`](rust/README.md) há uma reescrita do **agente** (o processo que recebe o teclado e o mouse) em Rust: 0,19 MB contra 26 MB do `.exe`, conectado em ~40 ms. Fala o mesmo protocolo e já conversa com o servidor em Python, mas **ainda não substitui nada** — este `.exe` não o usa. Testes: `.venv\Scripts\python.exe teste_agente_rust.py` (usa o `protocolo.py` e o `alvo.py` como gabarito).
+
 ## Limitações conhecidas
 
 - Windows ↔ Windows apenas.

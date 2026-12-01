@@ -1,0 +1,167 @@
+//! Agente do Multi PC - KVM em Rust (papel CLIENTE, v0.1).
+//!
+//!     kvm-agente.exe                      le o config.json do programa em Python e conecta
+//!     kvm-agente.exe --config C:\x.json   outro config
+//!     kvm-agente.exe --simular            nao injeta nada: so' registra no log
+//!     kvm-agente.exe --simular --telas "0,0,1920,1080;1920,0,1280,720"
+//!                                         monitores de mentira (so' com --simular; testes)
+//!     kvm-agente.exe --log C:\x.log       onde escrever o log
+//!     kvm-agente.exe -v                   log detalhado
+//!
+//! Conversa com o servidor em Python pelo MESMO protocolo (ver `protocolo.rs`).
+
+mod alvo;
+mod cliente;
+mod config;
+mod geometria;
+mod injetor;
+mod politica;
+mod protocolo;
+mod registro;
+mod tela;
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+
+const VERSAO: &str = env!("CARGO_PKG_VERSION");
+
+static PARAR: AtomicBool = AtomicBool::new(false);
+
+unsafe extern "system" fn ao_pedir_para_parar(_tipo: u32) -> i32 {
+    PARAR.store(true, Ordering::SeqCst);
+    1
+}
+
+struct Argumentos {
+    config: Option<PathBuf>,
+    log: Option<PathBuf>,
+    simular: bool,
+    telas: Option<Vec<(i32, i32, i32, i32)>>,
+    verboso: bool,
+    versao: bool,
+}
+
+/// `"x,y,l,a;x,y,l,a"` -> retangulos.
+fn ler_telas(texto: &str) -> Result<Vec<(i32, i32, i32, i32)>, String> {
+    texto
+        .split(';')
+        .map(|t| {
+            let n: Result<Vec<i32>, _> = t.split(',').map(|v| v.trim().parse::<i32>()).collect();
+            match n.map_err(|e| format!("--telas: {e}"))?.as_slice() {
+                [x, y, l, a] if *l > 0 && *a > 0 => Ok((*x, *y, *l, *a)),
+                _ => Err(format!("--telas: '{t}' nao e' x,y,largura,altura")),
+            }
+        })
+        .collect()
+}
+
+fn ler_argumentos() -> Result<Argumentos, String> {
+    let mut a = Argumentos { config: None, log: None, simular: false, telas: None, verboso: false, versao: false };
+    let mut it = std::env::args().skip(1);
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--config" => a.config = Some(it.next().ok_or("--config pede um caminho")?.into()),
+            "--log" => a.log = Some(it.next().ok_or("--log pede um caminho")?.into()),
+            "--simular" => a.simular = true,
+            "--telas" => a.telas = Some(ler_telas(&it.next().ok_or("--telas pede a lista")?)?),
+            "-v" | "--verboso" => a.verboso = true,
+            "--versao" => a.versao = true,
+            outro => return Err(format!("argumento desconhecido: {outro}")),
+        }
+    }
+    Ok(a)
+}
+
+fn main() -> ExitCode {
+    let args = match ler_argumentos() {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(2);
+        }
+    };
+    if args.versao {
+        println!("kvm-agente {VERSAO}");
+        return ExitCode::SUCCESS;
+    }
+
+    let caminho = args.config.clone().unwrap_or_else(config::caminho_padrao);
+    registro::iniciar(args.log.as_deref(), args.verboso);
+    let cfg = match config::Config::carregar(&caminho) {
+        Ok(c) => c,
+        Err(e) => {
+            error_exit(&e);
+            return ExitCode::from(2);
+        }
+    };
+
+    tela::ativar_dpi(); // antes de qualquer leitura de coordenada
+    let (geometria, telas) = match (&args.telas, args.simular) {
+        (Some(falsas), true) => {
+            let x0 = falsas.iter().map(|t| t.0).min().unwrap_or(0);
+            let y0 = falsas.iter().map(|t| t.1).min().unwrap_or(0);
+            let x1 = falsas.iter().map(|t| t.0 + t.2).max().unwrap_or(0);
+            let y1 = falsas.iter().map(|t| t.1 + t.3).max().unwrap_or(0);
+            let telas = falsas.iter().enumerate().map(|(i, &(x, y, w, h))| (x, y, w, h, i == 0)).collect();
+            ((x0, y0, x1 - x0, y1 - y0), telas)
+        }
+        (Some(_), false) => {
+            eprintln!("--telas so' vale com --simular");
+            return ExitCode::from(2);
+        }
+        _ => (tela::geometria_virtual(), tela::monitores()),
+    };
+    info!(
+        "app",
+        "kvm-agente v{VERSAO} | este PC: '{}' | desktop virtual {}x{} em ({},{}) | {} monitor(es): {}",
+        cfg.este_pc,
+        geometria.2,
+        geometria.3,
+        geometria.0,
+        geometria.1,
+        telas.len(),
+        telas
+            .iter()
+            .map(|&(x, y, w, h, p)| format!("{w}x{h} em ({x},{y}){}", if p { "*" } else { "" }))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    info!("app", "configuracao: {}", caminho.display());
+    if args.simular {
+        info!("app", "MODO SIMULADO: nada sera injetado no Windows");
+    }
+
+    // SAFETY: o handler so' escreve num atomico.
+    unsafe { SetConsoleCtrlHandler(Some(ao_pedir_para_parar), 1) };
+    let parar = Arc::new(AtomicBool::new(false));
+    {
+        // Liga o atomico do console ao `Arc` que o cliente consulta.
+        let parar = parar.clone();
+        std::thread::spawn(move || loop {
+            if PARAR.load(Ordering::SeqCst) {
+                parar.store(true, Ordering::SeqCst);
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        });
+    }
+
+    let retangulos = tela::so_retangulos(&telas);
+    let injetor: Box<dyn injetor::Injetor> = if args.simular {
+        Box::new(injetor::InjetorSimulado::new(geometria, &retangulos))
+    } else {
+        Box::new(injetor::InjetorWin32::new())
+    };
+    let mut c = cliente::Cliente::new(cfg, injetor, geometria, retangulos, parar, args.simular);
+    c.executar();
+    info!("app", "encerrado");
+    ExitCode::SUCCESS
+}
+
+fn error_exit(texto: &str) {
+    erro!("app", "{texto}");
+}

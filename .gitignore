@@ -24,3 +24,6 @@ __pycache__/
 
 # Ambiente virtual do projeto (nunca versionar)
 .venv/
+
+# Agente em Rust (rust/): artefatos de compilacao. Cargo.lock FICA (e' um binario).
+rust/target/
