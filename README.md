@@ -411,6 +411,16 @@ de quem ouve pode se recusar a abrir; o motivo aparece no Registro
 (*"nao consegui abrir a saida"*). Enquanto a origem está muda não chega pacote
 nenhum: é normal, o loopback do Windows não entrega silêncio.
 
+**Queda do agente (01/12/2026 03:12, v2.8.1).** O agente do ESQ morreu com
+`0xC0000005` (violação de acesso, em `ntdll.dll`) logo depois de abrir mais uma saída
+de áudio; o supervisor o relançou em 1 s. Não há dump, então a causa **não está
+provada**; o indício é o ciclo de áudio: cada saída criava e destruía o seu próprio
+`PyAudio()` (Pa_Initialize/Pa_Terminate) e a saída fechava após 5 s de silêncio da
+origem, o que dava cerca de **400 aberturas num dia**. Desde a v2.8.2 o PortAudio sobe
+**uma vez por processo** e só os streams abrem e fecham (um de cada vez, com trava),
+e a saída só fecha após 60 s sem pacote. Se voltar a cair, o `servico.log` mostra
+`o agente saiu com codigo -1073741819`.
+
 ## PC com mais de um monitor
 
 Cada PC ocupa **uma** célula no mapa, mesmo tendo vários monitores: a travessia

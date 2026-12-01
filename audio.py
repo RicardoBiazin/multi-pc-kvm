@@ -44,7 +44,10 @@ FORMATO = struct.Struct(">IB")         # taxa, canais
 PCM_POR_PACOTE = 1200                  # bytes: cabe no MTU de 1500 com folga
 PRE_BUFFER_MS = 60                     # reserva contra jitter antes de tocar
 BUFFER_MAXIMO_MS = 250                 # acima disto joga fora o mais antigo
-SEM_NOTICIA = 5.0                      # s sem pacote: a fonte sumiu
+# s sem pacote: a fonte sumiu. Era 5 s, mas o loopback nao manda quadro com o PC
+# mudo, entao a saida fechava e reabria o dia todo (~400 aberturas); silencio na
+# saida e' de graca, abrir stream nao.
+SEM_NOTICIA = 60.0
 
 
 # -- pacote ------------------------------------------------------------------
@@ -83,6 +86,61 @@ def desempacotar(chave: bytes, pacote: bytes):
 
 
 # -- backends do Windows (trocaveis nos testes) ------------------------------
+#
+# UM PyAudio por processo, e toda chamada ao PortAudio serializada. Ate' a v2.8.1
+# cada saida/captura criava o seu `PyAudio()` e o destruia ao fechar (Pa_Initialize/
+# Pa_Terminate): o agente da esquerda abriu ~400 saidas num dia (a fonte cala e
+# volta o tempo todo) e, em 01/12/2026 03:12, morreu com 0xC0000005 em ntdll.dll
+# logo depois de abrir mais uma. Nao ha' dump para provar a causa; o que se sabe e'
+# que inicializar/terminar o PortAudio em ciclo, com threads do WASAPI e outra
+# thread mexendo ao mesmo tempo, e' o ponto fragil. Aqui o PortAudio sobe uma vez e
+# so' os streams abrem e fecham, um de cada vez.
+
+_PA_LOCK = threading.RLock()
+_pa_unico = None
+_streams_abertos = 0
+
+
+def _pa_compartilhado(pa):
+    """O PyAudio do processo (criado na primeira vez). Chamar com _PA_LOCK."""
+    global _pa_unico
+    if _pa_unico is None:
+        _pa_unico = pa.PyAudio()
+    return _pa_unico
+
+
+def _abrir_stream(pa, preparar):
+    """Abre um stream no PyAudio unico. `preparar(pa_obj)` devolve os kwargs do
+    `open`. Se a abertura falha (dispositivo padrao mudou, placa removida), o
+    PortAudio e' reiniciado -- so' se nenhum outro stream estiver aberto -- e a
+    abertura e' tentada uma vez mais: a lista de dispositivos dele e' a do
+    momento em que subiu."""
+    global _pa_unico, _streams_abertos
+    with _PA_LOCK:
+        try:
+            stream = _pa_compartilhado(pa).open(**preparar(_pa_unico))
+        except Exception:
+            if _streams_abertos or _pa_unico is None:
+                raise
+            try:
+                _pa_unico.terminate()
+            except Exception:
+                log.debug("falha ao reiniciar o PortAudio", exc_info=True)
+            _pa_unico = None
+            stream = _pa_compartilhado(pa).open(**preparar(_pa_unico))
+        _streams_abertos += 1
+        return stream
+
+
+def _fechar_stream(stream) -> None:
+    global _streams_abertos
+    with _PA_LOCK:
+        for passo in (stream.stop_stream, stream.close):
+            try:
+                passo()
+            except Exception:
+                log.debug("falha ao fechar o stream", exc_info=True)
+        _streams_abertos = max(0, _streams_abertos - 1)
 
 
 class _Captura:
@@ -90,8 +148,8 @@ class _Captura:
 
     def __init__(self, ao_receber):
         import pyaudiowpatch as pa  # aqui, e nao no topo: o programa abre sem som
-        self._pa = pa.PyAudio()
-        lb = self._pa.get_default_wasapi_loopback()
+        with _PA_LOCK:
+            lb = _pa_compartilhado(pa).get_default_wasapi_loopback()
         self.taxa = int(lb["defaultSampleRate"])
         capturados = int(lb["maxInputChannels"])
         # Som surround (5.1, 7.1) vira estereo aqui: so' os dois primeiros
@@ -111,18 +169,13 @@ class _Captura:
                 ao_receber(dados)
             return (None, pa.paContinue)
 
-        self._stream = self._pa.open(
+        self._stream = _abrir_stream(pa, lambda p: dict(
             format=pa.paInt16, channels=capturados, rate=self.taxa, input=True,
-            input_device_index=lb["index"], frames_per_buffer=960,
-            stream_callback=callback)
+            input_device_index=p.get_default_wasapi_loopback()["index"],
+            frames_per_buffer=960, stream_callback=callback))
 
     def parar(self) -> None:
-        for passo in (self._stream.stop_stream, self._stream.close,
-                      self._pa.terminate):
-            try:
-                passo()
-            except Exception:
-                log.debug("falha ao fechar a captura", exc_info=True)
+        _fechar_stream(self._stream)
 
 
 class _Saida:
@@ -130,24 +183,17 @@ class _Saida:
 
     def __init__(self, taxa: int, canais: int, puxar):
         import pyaudiowpatch as pa
-        self._pa = pa.PyAudio()
-        info = self._pa.get_default_output_device_info()
 
         def callback(_dados, quadros, tempo, estado):
             return (puxar(quadros * canais * 2), pa.paContinue)
 
-        self._stream = self._pa.open(
+        self._stream = _abrir_stream(pa, lambda p: dict(
             format=pa.paInt16, channels=canais, rate=taxa, output=True,
-            output_device_index=info["index"], frames_per_buffer=480,
-            stream_callback=callback)
+            output_device_index=p.get_default_output_device_info()["index"],
+            frames_per_buffer=480, stream_callback=callback))
 
     def parar(self) -> None:
-        for passo in (self._stream.stop_stream, self._stream.close,
-                      self._pa.terminate):
-            try:
-                passo()
-            except Exception:
-                log.debug("falha ao fechar a saida", exc_info=True)
+        _fechar_stream(self._stream)
 
 
 # -- o conjunto que cada papel (servidor ou cliente) carrega ------------------

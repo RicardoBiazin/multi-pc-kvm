@@ -4037,6 +4037,93 @@ def teste_sair_da_bandeja_para_de_verdade() -> None:
            len(dica) <= 127, f"{len(dica)} caracteres")
 
 
+def teste_portaudio_unico() -> None:
+    """O PortAudio sobe UMA vez por processo (crash 0xC0000005 de 01/12/2026)."""
+    print("audio: um PortAudio por processo")
+    import types
+    import audio
+
+    class StreamFalso:
+        def __init__(self, kw):
+            self.kw, self.parado, self.fechado = kw, 0, 0
+
+        def stop_stream(self):
+            self.parado += 1
+
+        def close(self):
+            self.fechado += 1
+
+    class PyAudioFalso:
+        criados = 0
+        terminados = 0
+        falhar = 0
+
+        def __init__(self):
+            PyAudioFalso.criados += 1
+
+        def open(self, **kw):
+            if PyAudioFalso.falhar:
+                PyAudioFalso.falhar -= 1
+                raise OSError("dispositivo mudou")
+            return StreamFalso(kw)
+
+        def terminate(self):
+            PyAudioFalso.terminados += 1
+
+        def get_default_output_device_info(self):
+            return {"index": 3}
+
+        def get_default_wasapi_loopback(self):
+            return {"index": 4, "defaultSampleRate": 48000, "maxInputChannels": 2}
+
+    fake = types.SimpleNamespace(PyAudio=PyAudioFalso, paInt16=8, paContinue=0)
+    real = sys.modules.get("pyaudiowpatch")
+    sys.modules["pyaudiowpatch"] = fake
+    audio._pa_unico, audio._streams_abertos = None, 0
+    try:
+        saidas = [audio._Saida(48000, 2, lambda n: bytes(n)) for _ in range(3)]
+        cap = audio._Captura(lambda d: None)
+        checar("varias saidas e uma captura usam o MESMO PyAudio",
+               PyAudioFalso.criados == 1, str(PyAudioFalso.criados))
+        checar("a saida abre no dispositivo padrao",
+               saidas[0]._stream.kw["output_device_index"] == 3
+               and cap._stream.kw["input_device_index"] == 4)
+        flux = [s._stream for s in saidas] + [cap._stream]
+        for s in saidas:
+            s.parar()
+        cap.parar()
+        checar("fechar para e fecha o stream, uma vez", all(
+            f.parado == 1 and f.fechado == 1 for f in flux))
+        checar("e NAO termina o PortAudio (era o ciclo que antecedeu o crash)",
+               PyAudioFalso.terminados == 0 and audio._streams_abertos == 0)
+        audio._Saida(48000, 2, lambda n: bytes(n)).parar()
+        checar("reabrir depois de fechar tudo continua no mesmo PyAudio",
+               PyAudioFalso.criados == 1)
+
+        PyAudioFalso.falhar = 1
+        s = audio._Saida(48000, 2, lambda n: bytes(n))
+        checar("abertura falhou sem nada aberto: reinicia o PortAudio e tenta de novo",
+               PyAudioFalso.criados == 2 and PyAudioFalso.terminados == 1
+               and s._stream.kw["output_device_index"] == 3)
+        PyAudioFalso.falhar = 1
+        try:
+            audio._Saida(48000, 2, lambda n: bytes(n))
+            levantou = False
+        except OSError:
+            levantou = True
+        checar("com outro stream aberto NAO reinicia (derrubaria o som dele)",
+               levantou and PyAudioFalso.criados == 2 and PyAudioFalso.terminados == 1)
+        s.parar()
+        checar("o contador de streams volta a zero", audio._streams_abertos == 0)
+    finally:
+        audio._pa_unico, audio._streams_abertos = None, 0
+        if real is None:
+            sys.modules.pop("pyaudiowpatch", None)
+        else:
+            sys.modules["pyaudiowpatch"] = real
+    checar("fonte calada por 60 s e' que fecha a saida (nao 5)", audio.SEM_NOTICIA >= 60)
+
+
 def teste_desligar_hibernar_acordar() -> None:
     """Desligar/hibernar todos os PCs e o Wake-on-LAN (v2.8.0)."""
     print("desligar, hibernar e acordar os PCs")
@@ -4524,6 +4611,7 @@ def main() -> int:
     teste_sair_da_bandeja_para_de_verdade()
     teste_supervisor_morre_com_o_pai()
     teste_desligar_hibernar_acordar()
+    teste_portaudio_unico()
     print()
     if falhas:
         print(f"{len(falhas)} FALHA(S): {', '.join(falhas)}")
