@@ -637,7 +637,7 @@ Em [`rust/`](rust/README.md) há uma reescrita do **agente** (o processo que rec
 **Desde a v2.9.0 o supervisor pode usá-lo na tela de bloqueio**, onde o agente é recriado a cada bloqueio e o Python leva ~10 s para conectar (o Rust, ~40 ms). É **opt-in e nasce desligado**:
 
 1. Copie o `kvm-agente.exe` (anexo do Release) para a **pasta do `MultiPC-KVM.exe`**.
-2. No `config.json`, ponha `"agente_rust": true`.
+2. No `config.json`, ponha `"agente_rust": true` — ou rode o **`ativar-agente-rust.bat`** (pede Administrador, valida o JSON antes de gravar; o `desativar-agente-rust.bat` desfaz). O supervisor lê o config a cada lançamento: vale já no próximo bloqueio de tela.
 
 Só vale quando **tudo** isto é verdade; na dúvida o agente é o de sempre (Python): o desktop **não** é o Default (o Rust ainda não tem os hooks de teclado e mouse, então na área de trabalho este PC não conseguiria comandar os outros), este PC **não** é o servidor, e o `kvm-agente.exe` está ao lado. Se o Rust morrer ao nascer, o supervisor volta ao Python até reiniciar. Log do Rust: `multipc-kvm-<PC>-agente-rust.log`. **Ainda não foi testado numa tela de bloqueio de verdade** (só o contrato com o supervisor: código de saída 20 + bilhete). Testes: `.venv\Scripts\python.exe teste_agente_rust.py` (usa o `protocolo.py`, o `alvo.py`, o `arquivos.py` e o `clipboard_win.py` como gabarito).
 
