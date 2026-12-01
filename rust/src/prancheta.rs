@@ -165,6 +165,115 @@ mod win {
         }
     }
 
+    /// Plano B da leitura: pega o conteudo pelo IDataObject do OLE.
+    ///
+    /// Programa que publica com `OleSetClipboard` (o Explorer, ao copiar arquivo)
+    /// pode deixar no clipboard CRU apenas o marcador "DataObject": as formas de
+    /// verdade sao renderizadas sob demanda e nao aparecem para
+    /// `EnumClipboardFormats` nem `IsClipboardFormatAvailable`. Devolve `None` em
+    /// qualquer tropeco -- e' um plano B, nao pode virar mais uma fonte de falha.
+    pub(super) fn ler_por_ole() -> Option<Conteudo> {
+        use windows::Win32::System::Com::{DVASPECT_CONTENT, FORMATETC, IDataObject, TYMED_HGLOBAL};
+        use windows::Win32::System::Com::DATADIR_GET;
+        use windows::Win32::System::Ole::{OleGetClipboard, OleInitialize, ReleaseStgMedium};
+
+        // SAFETY: chamadas COM numa thread propria; todo ponteiro vem do proprio COM.
+        unsafe {
+            // Barato e idempotente na mesma thread (S_FALSE se ja' iniciado).
+            let _ = OleInitialize(None);
+            let objeto: IDataObject = match OleGetClipboard() {
+                Ok(o) => o,
+                Err(e) => {
+                    info!("prancheta", "o OLE nao entregou o IDataObject: {e}");
+                    return None;
+                }
+            };
+            let mut disponiveis: Vec<u16> = Vec::new();
+            let enumerador = match objeto.EnumFormatEtc(DATADIR_GET.0 as u32) {
+                Ok(e) => e,
+                Err(e) => {
+                    info!("prancheta", "nao consegui enumerar o IDataObject: {e}");
+                    return None;
+                }
+            };
+            loop {
+                let mut f = [FORMATETC::default()];
+                if enumerador.Next(&mut f, None) != windows::Win32::Foundation::S_OK {
+                    break;
+                }
+                disponiveis.push(f[0].cfFormat);
+            }
+            let tem = |c: u32| disponiveis.contains(&(c as u16));
+            if !(tem(CF_HDROP) || tem(CF_UNICODETEXT) || tem(CF_DIB)) {
+                info!("prancheta", "o IDataObject respondeu, mas nao oferece nada que eu saiba levar");
+                return None;
+            }
+            let pegar = |codigo: u32| -> Option<Vec<u8>> {
+                let fmt = FORMATETC {
+                    cfFormat: codigo as u16,
+                    ptd: std::ptr::null_mut(),
+                    dwAspect: DVASPECT_CONTENT.0,
+                    lindex: -1,
+                    tymed: TYMED_HGLOBAL.0 as u32,
+                };
+                let mut meio = match objeto.GetData(&fmt) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        info!("prancheta", "o IDataObject oferecia o formato {codigo} mas nao entregou: {e}");
+                        return None;
+                    }
+                };
+                let h = meio.u.hGlobal.0 as *mut c_void;
+                let bytes = bytes_de(h);
+                ReleaseStgMedium(&mut meio);
+                bytes
+            };
+            // Mesma ordem do clipboard cru: arquivo antes de texto.
+            if tem(CF_HDROP) {
+                if let Some(b) = pegar(CF_HDROP) {
+                    let caminhos = arquivos::ler_hdrop(&b);
+                    if !caminhos.is_empty() {
+                        info!("prancheta", "li {} arquivo(s) pela via OLE", caminhos.len());
+                        return Some(Conteudo::Arquivos(caminhos));
+                    }
+                }
+            }
+            if tem(CF_UNICODETEXT) {
+                if let Some(b) = pegar(CF_UNICODETEXT) {
+                    let u16s: Vec<u16> = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+                    let fim = u16s.iter().position(|&c| c == 0).unwrap_or(u16s.len());
+                    let texto = String::from_utf16_lossy(&u16s[..fim]);
+                    if !texto.is_empty() {
+                        info!("prancheta", "li texto pela via OLE");
+                        return Some(Conteudo::Texto(texto));
+                    }
+                }
+            }
+            if tem(CF_DIB) {
+                if let Some(dib) = pegar(CF_DIB) {
+                    info!("prancheta", "li imagem pela via OLE");
+                    return imagem_de_dib(&dib);
+                }
+            }
+            None
+        }
+    }
+
+    /// DIB cru -> imagem, ou `None` se nao der para levar (grande demais, ilegivel).
+    fn imagem_de_dib(dib: &[u8]) -> Option<Conteudo> {
+        match imagem::dib_para_png(dib) {
+            Ok(png) if png.len() > imagem::TETO_IMAGEM => {
+                info!("prancheta", "imagem de {:.1} MB ignorada (teto de 8 MB)", png.len() as f64 / 1e6);
+                None
+            }
+            Ok(png) => Some(Conteudo::Imagem(png)),
+            Err(e) => {
+                aviso!("prancheta", "imagem no formato DIB nao pudemos converter: {e}");
+                None
+            }
+        }
+    }
+
     fn ler_uma_vez() -> Result<Option<Conteudo>, String> {
         let dib = {
             let _aberto = Aberto::abrir()?;
@@ -203,18 +312,12 @@ mod win {
                 }
             }
         };
-        // Converter fora do clipboard aberto: imagem grande demora.
-        let Some(dib) = dib else { return Ok(None) };
-        match imagem::dib_para_png(&dib) {
-            Ok(png) if png.len() > imagem::TETO_IMAGEM => {
-                info!("prancheta", "imagem de {:.1} MB ignorada (teto de 8 MB)", png.len() as f64 / 1e6);
-                Ok(None)
-            }
-            Ok(png) => Ok(Some(Conteudo::Imagem(png))),
-            Err(e) => {
-                aviso!("prancheta", "imagem no formato DIB nao pudemos converter: {e}");
-                Ok(None)
-            }
+        // Nada que conheca no clipboard cru: ainda pode haver conteudo publicado
+        // por OLE. Fora do clipboard aberto, porque o OLE abre o clipboard ele mesmo.
+        // Converter fora do clipboard aberto tambem: imagem grande demora.
+        match dib {
+            None => Ok(ler_por_ole()),
+            Some(dib) => Ok(imagem_de_dib(&dib)),
         }
     }
 
@@ -809,6 +912,23 @@ mod testes_reais {
         let lista = vec!["C:\\Windows\\win.ini".to_string(), "C:\\Windows\\ação 👍.txt".to_string()];
         a.escrever(&Conteudo::Arquivos(lista.clone())).expect("escrever arquivos");
         assert_eq!(a.ler().unwrap(), Some(Conteudo::Arquivos(lista)));
+
+        // OLE: o PowerShell publica uma lista de arquivos por OleSetClipboard (como o
+        // Explorer); o plano B tem de le-la pelo IDataObject
+        let alvo = std::env::temp_dir().join(format!("kvm-ole-{}.txt", std::process::id()));
+        std::fs::write(&alvo, b"x").unwrap();
+        let st = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", &format!("Set-Clipboard -Path '{}'", alvo.display())])
+            .status()
+            .unwrap();
+        assert!(st.success(), "Set-Clipboard");
+        std::thread::sleep(Duration::from_millis(300));
+        let por_ole = super::win::ler_por_ole();
+        let _ = std::fs::remove_file(&alvo);
+        match por_ole {
+            Some(Conteudo::Arquivos(c)) => assert!(c[0].ends_with(alvo.file_name().unwrap().to_str().unwrap()), "{c:?}"),
+            outro => panic!("a via OLE nao leu os arquivos: {outro:?}"),
+        }
 
         // o Sincronizador fecha o circuito: uma copia "local" sai pela rede, o eco nao
         let enviados = Arc::new(Mutex::new(Vec::new()));

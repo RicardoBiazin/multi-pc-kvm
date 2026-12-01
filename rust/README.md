@@ -6,7 +6,7 @@ de configuração, o supervisor do início automático e o papel de servidor
 continuam em Python. Um agente Rust conversa com um servidor Python sem que ele
 perceba a diferença.
 
-**Estado: v0.4.0, papel CLIENTE (receber e injetar). Ainda não substitui nada**
+**Estado: v0.5.0, papel CLIENTE (receber e injetar). Ainda não substitui nada**
 — o `MultiPC-KVM.exe` não o usa. Nada aqui altera o programa que vai nos Releases.
 
 ## Por que
@@ -15,7 +15,7 @@ Medido em 01/12/2026, nesta máquina (Windows 11):
 
 | | agente Python (PyInstaller `--onefile`) | kvm-agente (Rust, release) |
 |---|---|---|
-| tamanho do executável | 26,2 MB | **0,91 MB** (955 392 B; 0,58 MB na 0.1.0, antes do farol, da imagem e dos arquivos) |
+| tamanho do executável | 26,2 MB | **1,04 MB** (1 043 456 B; 0,58 MB na 0.1.0, antes de farol, clipboard, OLE e desktop) |
 | do lançamento até conectado e com handshake feito | ~10 s medidos ao desbloquear a tela | **38 ms** |
 | memória (working set), conectado | — | 7,4 MB |
 | precisa de Python, venv, `_MEI` extraído em `%TEMP%` | sim (e já foi apagado por baixo) | não |
@@ -52,14 +52,19 @@ repetidos viram `a (2).txt`; a recepção para se chegar mais byte que o anuncia
 Corrige também um furo: o Python **nunca cria arquivo vazio** recebido (sem bloco,
 falha em "faltou chegar").
 
+**v0.5.0:** `energia` (desligar/hibernar/cancelar pelo `shutdown.exe`, igual ao Python;
+em `--simular` só vai para o log), leitura do clipboard publicado por OLE (o Explorer
+ao copiar arquivo), **troca de desktop** (`--desktop`, `--bilhete`: a tela bloqueou →
+anota o desktop novo e sai com 20, o contrato com o supervisor) e a **trava de instância
+única** (mesmo mutex `Global\MultiPCKVM-motor` do motor Python; sai com 3 se já há um).
+
 **Ainda NÃO faz** (cai em "ignorado", sem derrubar a conexão):
-leitura de clipboard publicado por OLE (`DataObject`) — por isso arquivo copiado
-no Explorer (que publica por OLE) ainda não é lido — e a leitura como SYSTEM pelo
-usuário logado, áudio, comando bidirecional (os hooks do
-teclado/mouse *deste* PC), energia (desligar/hibernar: destrutivo, só entra com
-teste próprio), cursor virtual,
+a leitura do clipboard de arquivos pelo usuário logado quando o agente é SYSTEM,
+áudio, comando bidirecional (os hooks do
+teclado/mouse *deste* PC), cursor virtual,
 gravar o layout recebido no `config.json` (só em memória),
-papel de servidor, e ser lançado pelo supervisor no desktop certo (Winlogon).
+papel de servidor. O supervisor já o lança **na tela de bloqueio** (opt-in, ver o README
+principal), mas isso **ainda não foi visto numa tela de bloqueio de verdade**.
 
 ## Compilar e testar
 
@@ -68,7 +73,7 @@ usuário com `scoop install mingw rustup` e `rustup default stable-x86_64-pc-win
 
 ```
 cd rust
-cargo test                    # 51 testes unitários (geometria, alvo, política, protocolo, injetor, redes, descoberta, imagem, prancheta, arquivos)
+cargo test                    # 58 testes unitários (geometria, alvo, política, protocolo, injetor, redes, descoberta, imagem, prancheta, arquivos)
 cargo test -- --ignored       # injeta no cursor REAL e o devolve (precisa de sessão interativa)
 $env:KVM_TESTE_CLIPBOARD_REAL=1; cargo test -- --ignored clipboard_real   # SOBRESCREVE o clipboard (devolve texto/imagem)
 cargo build --release         # rust\target\release\kvm-agente.exe
@@ -93,6 +98,7 @@ kvm-agente.exe --config C:\x.json    outro config
 kvm-agente.exe --log C:\x.log        onde escrever o log
 kvm-agente.exe --sem-descoberta     não escuta o farol UDP (porta 24811)
 kvm-agente.exe --porta-farol N       outra porta do farol (testes; a real é 24811)
+kvm-agente.exe --desktop NOME --bilhete ARQ   (o supervisor passa; ver a troca de desktop)
 kvm-agente.exe --pasta-recebidos PASTA   onde gravar os arquivos recebidos (testes)
 kvm-agente.exe --simular --prancheta-simulada PASTA   clipboard de mentira comandado por arquivos (testes)
 kvm-agente.exe --simular             não injeta nada: só registra o que injetaria

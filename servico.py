@@ -69,6 +69,7 @@ DESCRICAO = ("Sobe o Multi PC - KVM no boot e o mantem no desktop de entrada, "
 TAREFA_RODANDO = 4
 
 DESKTOP_PADRAO = "Default"
+SAIDA_JA_RODANDO = 3  # o agente (Python ou Rust) achou outro motor no ar
 # Se o agente morrer antes disto, tratamos como falha e esperamos antes de
 # tentar de novo: sem essa pausa, um config quebrado vira um lanca-e-morre em
 # laco fechado, comendo CPU e enchendo o log.
@@ -125,6 +126,75 @@ def linha_do_agente(desktop: str) -> tuple[str, str]:
     script = conf.pasta_do_executavel() / "app.py"
     return executavel, (f'"{executavel}" "{script}" --agente '
                         f'--desktop "{desktop}"')
+
+
+# -- o agente em Rust (opcional) ---------------------------------------------
+
+NOME_DO_AGENTE_RUST = "kvm-agente.exe"
+
+
+def agente_rust_ao_lado() -> pathlib.Path | None:
+    """`kvm-agente.exe` na pasta deste executavel, se estiver la'."""
+    achado = conf.pasta_do_executavel() / NOME_DO_AGENTE_RUST
+    return achado if achado.is_file() else None
+
+
+def quer_agente_rust(cfg: dict, desktop: str, rust: pathlib.Path | None) -> bool:
+    """O agente em Rust atende este desktop?
+
+    So' quando TUDO isto vale -- na duvida, o de sempre (Python):
+
+      * `agente_rust` ligado no config.json (nasce DESLIGADO);
+      * o `kvm-agente.exe` esta' ao lado deste executavel;
+      * o desktop NAO e' o Default: o agente em Rust ainda nao tem os hooks do
+        teclado e do mouse, entao na area de trabalho este PC nao conseguiria
+        comandar os outros. Na tela de bloqueio (Winlogon) so' se recebe, e ai' o
+        Rust nasce em ~40 ms em vez de ~10 s;
+      * este PC nao e' o servidor (o papel de servidor so' existe em Python).
+    """
+    if not cfg.get("agente_rust") or rust is None:
+        return False
+    if desktop.lower() == DESKTOP_PADRAO.lower():
+        return False
+    eu = cfg.get("este_pc")
+    return not any(p.get("nome") == eu and p.get("servidor")
+                   for p in cfg.get("pcs") or [])
+
+
+def linha_do_agente_rust(rust: pathlib.Path, desktop: str,
+                         cfg: dict) -> tuple[str, str]:
+    """(executavel, linha de comando) do agente em Rust num desktop.
+
+    O `--bilhete` e' o mesmo arquivo que o agente em Python usa para dizer ao
+    supervisor onde nascer depois da troca de desktop (ver `_gravar_desktop`).
+    """
+    log_do_agente = conf.pasta_de_saida() / (
+        f"multipc-kvm-{cfg.get('este_pc', 'pc')}-agente-rust.log")
+    return str(rust), (f'"{rust}" --config "{conf.caminho_config()}" '
+                       f'--desktop "{desktop}" '
+                       f'--bilhete "{_arquivo_do_desktop()}" '
+                       f'--log "{log_do_agente}"')
+
+
+def escolher_agente(desktop: str, permitir_rust: bool = True,
+                    cfg: dict | None = None) -> tuple[str, str, bool]:
+    """(executavel, linha de comando, e_rust) do agente a lancar neste desktop.
+
+    Qualquer tropeco aqui cai no agente em Python: a tela de bloqueio nao pode
+    depender de uma otimizacao.
+    """
+    try:
+        if permitir_rust:
+            cfg = cfg if cfg is not None else conf.carregar()
+            rust = agente_rust_ao_lado()
+            if quer_agente_rust(cfg, desktop, rust):
+                executavel, comando = linha_do_agente_rust(rust, desktop, cfg)
+                return executavel, comando, True
+    except Exception:
+        log.warning("nao consegui decidir pelo agente em Rust; usando o de "
+                    "sempre", exc_info=True)
+    executavel, comando = linha_do_agente(desktop)
+    return executavel, comando, False
 
 
 def xml_da_tarefa() -> str:
@@ -319,16 +389,20 @@ def supervisionar(parar: threading.Event) -> None:
     # Se um agente que reaproveita a extracao morrer ao nascer, volta-se ao modo
     # de sempre: a tela de bloqueio nao pode depender de uma otimizacao.
     reaproveitar = REAPROVEITAR_EXTRACAO and ambiente_de_reuso() is not None
+    # O agente em Rust (opcional, so' fora do Default): se morrer ao nascer, volta-se
+    # ao Python para sempre -- a tela de bloqueio nao pode ficar sem agente.
+    usar_rust = True
     while not parar.is_set():
         sessao = sessao_win.sessao_do_console()
         if sessao is None:  # entre o boot e o Winlogon, ou troca de usuario
             parar.wait(2)
             continue
-        executavel, comando = linha_do_agente(desktop)
+        executavel, comando, e_rust = escolher_agente(desktop, usar_rust)
         try:
             processo = sessao_win.lancar_na_sessao(
                 sessao, desktop, executavel, comando,
-                ambiente_extra=ambiente_de_reuso() if reaproveitar else None)
+                ambiente_extra=(ambiente_de_reuso()
+                                if reaproveitar and not e_rust else None))
         except Exception:
             log.error("nao consegui lancar o agente na sessao %d, desktop %s",
                       sessao, desktop, exc_info=True)
@@ -364,10 +438,16 @@ def supervisionar(parar: threading.Event) -> None:
             desktop = _ler_desktop()
             log.info("o desktop de entrada virou %s; relancando", desktop)
             continue
-        log.info("o agente saiu com codigo %s", codigo)
+        log.info("o agente%s saiu com codigo %s", " (Rust)" if e_rust else "",
+                 codigo)
         desktop = _ler_desktop()
         if time.monotonic() - nasceu < VIDA_CURTA:
-            if reaproveitar:
+            if e_rust:
+                if codigo != SAIDA_JA_RODANDO:
+                    usar_rust = False
+                    log.warning("o agente em Rust morreu ao nascer (codigo %s); "
+                                "daqui em diante so' o de Python", codigo)
+            elif reaproveitar:
                 reaproveitar = False
                 log.warning("o agente morreu ao nascer reaproveitando a "
                             "extracao do supervisor; daqui em diante cada "
@@ -600,7 +680,7 @@ def rodar_agente(cfg: dict) -> int:
         # supervisor tenta de novo daqui a pouco, e quando a janela parar o
         # agente assume.
         log.error("%s", exc)
-        return 3
+        return SAIDA_JA_RODANDO
     except ValueError as exc:
         log.error("configuracao incompleta: %s", exc)
         log.error("o inicio automatico le' o config.json ao lado do "

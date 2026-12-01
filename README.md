@@ -632,7 +632,14 @@ condições.
 
 ## Agente em Rust (experimento)
 
-Em [`rust/`](rust/README.md) há uma reescrita do **agente** (o processo que recebe o teclado e o mouse) em Rust: 0,9 MB contra 26 MB do `.exe`, conectado em ~40 ms (v0.4.0: acha o servidor que mudou de IP pelo farol, manda os MACs para o Wake-on-LAN e leva texto, imagem e arquivos da área de transferência). Fala o mesmo protocolo e já conversa com o servidor em Python, mas **ainda não substitui nada** — este `.exe` não o usa. Testes: `.venv\Scripts\python.exe teste_agente_rust.py` (usa o `protocolo.py` e o `alvo.py` como gabarito).
+Em [`rust/`](rust/README.md) há uma reescrita do **agente** (o processo que recebe o teclado e o mouse) em Rust: 1,0 MB contra 26 MB do `.exe`, conectado em ~40 ms. Fala o mesmo protocolo e leva texto, imagem e arquivos da área de transferência, acha o servidor que mudou de IP, manda os MACs para o Wake-on-LAN e atende desligar/hibernar.
+
+**Desde a v2.9.0 o supervisor pode usá-lo na tela de bloqueio**, onde o agente é recriado a cada bloqueio e o Python leva ~10 s para conectar (o Rust, ~40 ms). É **opt-in e nasce desligado**:
+
+1. Copie o `kvm-agente.exe` (anexo do Release) para a **pasta do `MultiPC-KVM.exe`**.
+2. No `config.json`, ponha `"agente_rust": true`.
+
+Só vale quando **tudo** isto é verdade; na dúvida o agente é o de sempre (Python): o desktop **não** é o Default (o Rust ainda não tem os hooks de teclado e mouse, então na área de trabalho este PC não conseguiria comandar os outros), este PC **não** é o servidor, e o `kvm-agente.exe` está ao lado. Se o Rust morrer ao nascer, o supervisor volta ao Python até reiniciar. Log do Rust: `multipc-kvm-<PC>-agente-rust.log`. **Ainda não foi testado numa tela de bloqueio de verdade** (só o contrato com o supervisor: código de saída 20 + bilhete). Testes: `.venv\Scripts\python.exe teste_agente_rust.py` (usa o `protocolo.py`, o `alvo.py`, o `arquivos.py` e o `clipboard_win.py` como gabarito).
 
 ## Limitações conhecidas
 

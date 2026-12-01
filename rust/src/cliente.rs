@@ -9,7 +9,7 @@
 //! O que ainda nao faz (cai em "ignorado" no log, sem derrubar a conexao):
 //! audio, comando bidirecional (hooks do
 //! teclado e do mouse locais), energia (`energia`: desligar/hibernar sao
-//! destrutivos, so' entram com teste proprio), cursor virtual e gravar o layout recebido em disco (quem escreve o config e' a
+//! cursor virtual e gravar o layout recebido em disco (quem escreve o config e' a
 //! janela em Python).
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,6 +22,7 @@ use serde_json::{json, Value};
 use crate::alvo::Alvo;
 use crate::config::{Config, Pc};
 use crate::descoberta::Descoberta;
+use crate::energia::{self, Acao, Executor};
 use crate::geometria::Monitor;
 use crate::injetor::Injetor;
 use crate::politica::Politica;
@@ -75,6 +76,8 @@ pub struct Cliente {
     descoberta: Option<Descoberta>,
     /// A area de transferencia deste PC (Windows ou de mentira, nos testes).
     area: Arc<dyn Area>,
+    /// Quem roda o `shutdown.exe` (de mentira em `--simular`).
+    energia: Arc<dyn Executor>,
     /// O sincronizador da conexao atual (nasce e morre com ela).
     sinc: Option<Arc<Sincronizador>>,
     avisos: std::collections::HashMap<String, Instant>,
@@ -91,6 +94,7 @@ impl Cliente {
         simular: bool,
         descoberta: Option<Descoberta>,
         area: Arc<dyn Area>,
+        energia: Arc<dyn Executor>,
     ) -> Self {
         let politica = Politica::de_json(Some(&cfg.opcoes));
         let (x0, y0, largura, altura) = geometria;
@@ -109,6 +113,7 @@ impl Cliente {
             simular,
             descoberta,
             area,
+            energia,
             sinc: None,
             avisos: Default::default(),
             ultimo_erro: String::new(),
@@ -395,6 +400,10 @@ impl Cliente {
                 }
                 return Ok(());
             }
+            "energia" => {
+                self.energia_do_servidor(msg.get("acao").and_then(Value::as_str).unwrap_or(""));
+                return Ok(());
+            }
             "arq" => {
                 if let Some(sinc) = &self.sinc {
                     sinc.aplicar_arquivo(msg);
@@ -402,7 +411,7 @@ impl Cliente {
                 return Ok(());
             }
             // Ainda nao feitos neste agente: o Python/servidor segue valendo.
-            "audio_envia" | "comando" | "devolver" | "energia" => {
+            "audio_envia" | "comando" | "devolver" => {
                 depurar!("cliente", "mensagem '{tipo}' ignorada (nao implementada no agente Rust)");
                 return Ok(());
             }
@@ -466,6 +475,23 @@ impl Cliente {
             outro => depurar!("cliente", "mensagem '{outro}' desconhecida"),
         }
         Ok(())
+    }
+
+    /// Desligar/hibernar/cancelar, a pedido do servidor. Em outra thread: o
+    /// `shutdown.exe` demora, e este laco e' o que le' a conexao.
+    fn energia_do_servidor(&self, acao: &str) {
+        let Some(a) = Acao::de_texto(acao) else {
+            depurar!("cliente", "acao de energia desconhecida: {acao:?}");
+            return;
+        };
+        aviso!("cliente", "o servidor pediu: {} este PC", a.verbo());
+        let ex = self.energia.clone();
+        let _ = thread::Builder::new().name(format!("energia-{}", a.nome())).spawn(move || {
+            let (ok, texto) = energia::executar(a, &*ex);
+            if !ok {
+                aviso!("cliente", "o Windows recusou ({}): {texto}", a.nome());
+            }
+        });
     }
 
     fn mover(&mut self, x: f64, y: f64) {

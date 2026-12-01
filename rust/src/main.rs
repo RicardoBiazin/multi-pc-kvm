@@ -17,6 +17,8 @@ mod arquivos;
 mod cliente;
 mod config;
 mod descoberta;
+mod desktop;
+mod energia;
 mod geometria;
 mod imagem;
 mod injetor;
@@ -55,6 +57,12 @@ struct Argumentos {
     prancheta_simulada: Option<PathBuf>,
     /// Onde gravar os arquivos recebidos (so' testes; o normal e' o %APPDATA% de quem cola).
     pasta_recebidos: Option<PathBuf>,
+    /// O desktop em que o supervisor lancou este agente (Default, Winlogon...).
+    desktop: Option<String>,
+    /// Onde anotar o desktop novo quando a tela troca (o supervisor le' de la').
+    bilhete: Option<PathBuf>,
+    /// So' testes (com --simular): arquivo cujo conteudo e' o "desktop de entrada".
+    desktop_de_entrada_em: Option<PathBuf>,
     telas: Option<Vec<(i32, i32, i32, i32)>>,
     verboso: bool,
     versao: bool,
@@ -75,7 +83,7 @@ fn ler_telas(texto: &str) -> Result<Vec<(i32, i32, i32, i32)>, String> {
 }
 
 fn ler_argumentos() -> Result<Argumentos, String> {
-    let mut a = Argumentos { config: None, log: None, simular: false, porta_farol: descoberta::PORTA, sem_descoberta: false, prancheta_simulada: None, pasta_recebidos: None, telas: None, verboso: false, versao: false };
+    let mut a = Argumentos { config: None, log: None, simular: false, porta_farol: descoberta::PORTA, sem_descoberta: false, prancheta_simulada: None, pasta_recebidos: None, desktop: None, bilhete: None, desktop_de_entrada_em: None, telas: None, verboso: false, versao: false };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -86,6 +94,11 @@ fn ler_argumentos() -> Result<Argumentos, String> {
                 a.porta_farol = it.next().and_then(|p| p.parse().ok()).ok_or("--porta-farol pede um numero de porta")?
             }
             "--sem-descoberta" => a.sem_descoberta = true,
+            "--desktop" => a.desktop = Some(it.next().ok_or("--desktop pede um nome")?),
+            "--bilhete" => a.bilhete = Some(it.next().ok_or("--bilhete pede um caminho")?.into()),
+            "--desktop-de-entrada-em" => {
+                a.desktop_de_entrada_em = Some(it.next().ok_or("--desktop-de-entrada-em pede um caminho")?.into())
+            }
             "--pasta-recebidos" => a.pasta_recebidos = Some(it.next().ok_or("--pasta-recebidos pede uma pasta")?.into()),
             "--prancheta-simulada" => {
                 a.prancheta_simulada = Some(it.next().ok_or("--prancheta-simulada pede uma pasta")?.into())
@@ -194,10 +207,53 @@ fn main() -> ExitCode {
         (None, true) => Arc::new(prancheta::AreaSimulada::new(std::env::temp_dir().join("kvm-agente-prancheta-simulada"))),
         (None, false) => Arc::new(prancheta::AreaWin32),
     };
-    let mut c = cliente::Cliente::new(cfg, injetor, geometria, retangulos, parar, args.simular, descoberta, area);
+    // Desligar o PC e' destrutivo: simulado, so' vai para o log.
+    let energia: Arc<dyn energia::Executor> =
+        if args.simular { Arc::new(energia::ExecutorSimulado) } else { Arc::new(energia::ExecutorReal) };
+    // Instancia unica, como o motor em Python (mesmo mutex): dois motores disputam os
+    // hooks e a porta. Simulado, nunca: o KVM de verdade desta maquina pode estar no ar.
+    let _trava = if args.simular {
+        None
+    } else {
+        match desktop::Trava::tomar() {
+            Ok(t) => t,
+            Err(()) => {
+                erro!("app", "o programa ja' esta' rodando nesta maquina (inicio automatico ou outra janela)");
+                return ExitCode::from(desktop::SAIDA_JA_RODANDO as u8);
+            }
+        }
+    };
+
+    // Vigia a troca de desktop (tela de bloqueio) quando o supervisor lancou o agente
+    // com --desktop: hook e SendInput valem para um desktop so'.
+    let saida = Arc::new(std::sync::atomic::AtomicI32::new(0));
+    let parar_tudo = parar.clone();
+    let _vigia = args.desktop.as_ref().map(|nome| {
+        let meu = if args.simular { Some(nome.clone()) } else { desktop::meu_desktop() };
+        info!("app", "agente no desktop {} (entrada: {})", meu.as_deref().unwrap_or("?"), desktop::desktop_de_entrada().as_deref().unwrap_or("?"));
+        let fonte: Arc<dyn desktop::FonteDeDesktop> = match (&args.desktop_de_entrada_em, args.simular) {
+            (Some(arq), true) => Arc::new(desktop::FonteEmArquivo(arq.clone())),
+            _ => Arc::new(desktop::FonteReal),
+        };
+        // Nasceu no desktop errado (a tela mudou entre o lance e o start): sai ja'.
+        if let Some(novo) = desktop::trocou(meu.as_deref(), fonte.entrada().as_deref()) {
+            if let Some(b) = &args.bilhete {
+                let _ = desktop::gravar_bilhete(b, &novo);
+            }
+            saida.store(desktop::SAIDA_TROCOU_DESKTOP, std::sync::atomic::Ordering::SeqCst);
+            parar.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        desktop::vigiar(meu, fonte, args.bilhete.clone(), parar.clone(), saida.clone())
+    });
+
+    let mut c = cliente::Cliente::new(cfg, injetor, geometria, retangulos, parar, args.simular, descoberta, area, energia);
     c.executar();
+    parar_tudo.store(true, std::sync::atomic::Ordering::SeqCst); // acorda o vigia
+    if let Some(v) = _vigia {
+        let _ = v.join();
+    }
     info!("app", "encerrado");
-    ExitCode::SUCCESS
+    ExitCode::from(saida.load(std::sync::atomic::Ordering::SeqCst) as u8)
 }
 
 fn error_exit(texto: &str) {

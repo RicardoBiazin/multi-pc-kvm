@@ -57,6 +57,15 @@ jobs:
       - name: Gerar o executavel
         run: python empacotar.py
 
+      - name: Testar e compilar o agente em Rust (opcional)
+        # O agente em Rust (rust/) e' opcional: so' entra em jogo com `agente_rust` ligado
+        # no config.json. Se falhar aqui, o Release sai assim mesmo, so' sem ele.
+        continue-on-error: true
+        working-directory: rust
+        run: |
+          cargo test
+          cargo build --release
+
       - name: Conferir o executavel
         # Um .exe que saiu pela metade (falta de dependencia, por exemplo) ainda
         # existe no disco; o tamanho e' a checagem barata que pega isso.
@@ -93,4 +102,10 @@ jobs:
         # O .bat vai junto: e' o que liga o inicio automatico no OUTRO PC sem
         # abrir Prompt de Comando como Administrador -- e precisa chegar la'
         # pelo mesmo download que o .exe.
-        run: gh release create "${{ github.ref_name }}" --title "${{ github.ref_name }}" --notes-file NOTES.md "dist/MultiPC-KVM.exe" "ligar-inicio-automatico.bat"
+        shell: bash
+        run: |
+          ANEXOS=("dist/MultiPC-KVM.exe" "ligar-inicio-automatico.bat")
+          # O agente em Rust vai junto quando compilou: e' so' copiar para a pasta do
+          # MultiPC-KVM.exe e ligar `agente_rust` no config.json.
+          if [ -f rust/target/release/kvm-agente.exe ]; then ANEXOS+=("rust/target/release/kvm-agente.exe"); fi
+          gh release create "${{ github.ref_name }}" --title "${{ github.ref_name }}" --notes-file NOTES.md "${ANEXOS[@]}"

@@ -18,6 +18,7 @@ Cobre:
   * regras da troca (troca desligada, canto) e a espera pelo servidor;
   * area de transferencia (texto e imagem) nos dois sentidos, com o DIB igual ao do Pillow;
   * arquivos pela area de transferencia (remetente e Recepcao do Python como gabarito);
+  * troca de desktop: a tela bloqueia -> codigo de saida 20 + bilhete (o contrato com o supervisor);
   * descoberta: servidor que mudou de IP e' achado pelo anuncio UDP (e anuncio falso nao vale);
   * MACs do hello iguais aos do `redes.py`;
   * queda e reconexao; servidor mudo (watchdog de 10 s); recusa do servidor.
@@ -68,7 +69,8 @@ class Agente:
     """O processo do agente + o servidor de mentira que ele enxerga."""
 
     def __init__(self, exe: pathlib.Path, chave: str = CHAVE, chave_do_servidor: str | None = None,
-                 telas: str | None = None, opcoes: dict | None = None, ip_do_servidor: str = "127.0.0.1"):
+                 telas: str | None = None, opcoes: dict | None = None, ip_do_servidor: str = "127.0.0.1",
+                 extra: list[str] | None = None):
         self.exe = exe
         self.chave_do_servidor = chave if chave_do_servidor is None else chave_do_servidor
         self.pasta = pathlib.Path(tempfile.mkdtemp(prefix="agente-rust-"))
@@ -96,6 +98,7 @@ class Agente:
                    "--pasta-recebidos", str(self.pasta / "recebidos")]
         if telas:
             comando += ["--telas", telas]
+        comando += extra or []
         self.proc = subprocess.Popen(comando, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                      creationflags=0x08000000)  # CREATE_NO_WINDOW
         self.conn: protocolo.Conexao | None = None
@@ -259,12 +262,27 @@ def teste_config_e_eventos(exe) -> None:
         a.enviar({"t": "bloquear"})
         checar("bloquear chama o bloqueio da estacao", a.esperar_log(r"simulado\s+bloquear_estacao") is not None)
 
-        a.enviar({"t": "energia", "acao": "desligar"})
         a.enviar({"t": "clip", "x": 1})
         a.enviar({"t": "audio_envia", "destinos": []})
         a.enviar({"t": "ping", "ts": 1.0})
-        checar("energia/clip/audio sao ignorados sem derrubar a conexao", a.receber(2) == {"t": "pong", "ts": 1.0})
-        checar("nada de desligar nem de erro no log", "desligando" not in a.texto_do_log())
+        checar("clip malformado e audio sao ignorados sem derrubar a conexao", a.receber(2) == {"t": "pong", "ts": 1.0})
+
+        # energia: em --simular o agente SO' registra a linha de comando; nada e' desligado
+        a.enviar({"t": "energia", "acao": "desligar"})
+        a.enviar({"t": "energia", "acao": "hibernar"})
+        a.enviar({"t": "energia", "acao": "cancelar"})
+        a.enviar({"t": "energia", "acao": "formatar"})
+        a.enviar({"t": "energia"})
+        a.enviar({"t": "ping", "ts": 2.0})
+        checar("energia desconhecida nao derruba a conexao", a.receber(2) == {"t": "pong", "ts": 2.0})
+        a.esperar_log(r"simulado\s+energia shutdown.exe /a", 3)
+        t = a.texto_do_log()
+        checar("desligar: o servidor pediu e o comando e' o do Python (so' no log)",
+               "o servidor pediu: desligando este PC" in t
+               and "energia shutdown.exe /s /t 20 /c Multi PC - KVM: desligando todos os PCs em 20 s. Para cancelar: shutdown /a" in t, t[-500:])
+        checar("hibernar e cancelar: comandos do Python",
+               "energia shutdown.exe /h" in t and "energia shutdown.exe /a" in t and "cancelando o desligamento de este PC" in t)
+        checar("acao desconhecida: nenhum comando extra", len(re.findall(r"simulado\s+energia", t)) == 3, t[-400:])
     finally:
         a.encerrar()
 
@@ -598,6 +616,42 @@ def receber_arq(a: Agente, prazo: float, fim: bool = False) -> list[dict]:
     return achadas
 
 
+def teste_troca_de_desktop(exe) -> None:
+    print("troca de desktop (tela de bloqueio)")
+    # O "desktop de entrada" e' um arquivo: nada aqui bloqueia a tela de ninguem.
+    pasta = pathlib.Path(tempfile.mkdtemp(prefix="agente-desk-"))
+    entrada, bilhete = pasta / "entrada.txt", pasta / "servico-desktop.txt"
+    entrada.write_text("Default", encoding="utf-8")
+    a = Agente(exe, extra=["--desktop", "Default", "--bilhete", str(bilhete), "--desktop-de-entrada-em", str(entrada)])
+    try:
+        checar("conecta normalmente no desktop certo", a.aceitar())
+        time.sleep(1.0)
+        checar("mesmo desktop: segue vivo e sem bilhete", a.proc.poll() is None and not bilhete.exists())
+        entrada.write_text("Winlogon", encoding="utf-8")
+        try:
+            codigo = a.proc.wait(5)
+        except subprocess.TimeoutExpired:
+            codigo = None
+        checar("a tela bloqueou: o agente sai com o codigo 20 (SAIDA_TROCOU_DESKTOP)", codigo == 20, str(codigo))
+        checar("e anota o desktop novo no bilhete", bilhete.exists() and bilhete.read_text(encoding="utf-8") == "Winlogon")
+    finally:
+        a.encerrar()
+
+    # nasceu no desktop errado: sai na hora, sem nem conectar a vida toda
+    entrada.write_text("Winlogon", encoding="utf-8")
+    bilhete.unlink(missing_ok=True)
+    b = Agente(exe, extra=["--desktop", "Default", "--bilhete", str(bilhete), "--desktop-de-entrada-em", str(entrada)])
+    try:
+        try:
+            codigo = b.proc.wait(5)
+        except subprocess.TimeoutExpired:
+            codigo = None
+        checar("nasceu no desktop errado: sai com 20 logo", codigo == 20, str(codigo))
+        checar("e deixa o bilhete", bilhete.exists() and bilhete.read_text(encoding="utf-8") == "Winlogon")
+    finally:
+        b.encerrar()
+
+
 def teste_queda_e_reconexao(exe) -> None:
     print("queda, reconexao, servidor mudo e recusa")
     a = Agente(exe)
@@ -663,6 +717,7 @@ def main() -> int:
     teste_descoberta(exe)
     teste_area_de_transferencia(exe)
     teste_arquivos(exe)
+    teste_troca_de_desktop(exe)
     if not args.rapido:
         teste_queda_e_reconexao(exe)
     teste_encerra_limpo(exe)

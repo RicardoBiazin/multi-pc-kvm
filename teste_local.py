@@ -1740,6 +1740,100 @@ def teste_agente_reaproveita_a_extracao() -> None:
            lancamentos[:2] == [True, False], str(lancamentos))
 
 
+def teste_agente_rust_no_supervisor() -> None:
+    """O supervisor so' escolhe o agente em Rust quando TUDO condiz, e volta ao Python
+    se ele morrer ao nascer (a tela de bloqueio nao pode ficar sem agente)."""
+    import servico
+    import sessao_win
+
+    print("supervisor e o agente em Rust (opcional, so' fora do Default)")
+    rust = pathlib.Path(r"C:\x\kvm-agente.exe")
+    cliente = {"este_pc": "esq", "agente_rust": True, "pcs": [
+        {"nome": "dir", "servidor": True}, {"nome": "esq"}]}
+    quer = servico.quer_agente_rust
+
+    checar("ligado, ao lado, na tela de bloqueio, num cliente: Rust",
+           quer(cliente, "Winlogon", rust))
+    checar("nasce DESLIGADO", not quer({**cliente, "agente_rust": False}, "Winlogon", rust)
+           and not quer({k: v for k, v in cliente.items() if k != "agente_rust"}, "Winlogon", rust))
+    checar("na area de trabalho (Default) nunca: o Rust ainda nao comanda ninguem",
+           not quer(cliente, "Default", rust) and not quer(cliente, "default", rust))
+    checar("o servidor nunca: o papel de servidor so' existe em Python",
+           not quer({**cliente, "este_pc": "dir"}, "Winlogon", rust))
+    checar("sem o kvm-agente.exe ao lado: Python", not quer(cliente, "Winlogon", None))
+    checar("Screen-saver conta como fora do Default", quer(cliente, "Screen-saver", rust))
+
+    # a linha de comando
+    real_ao_lado = servico.agente_rust_ao_lado
+    servico.agente_rust_ao_lado = lambda: rust
+    try:
+        exe, linha, e_rust = servico.escolher_agente("Winlogon", True, cliente)
+        checar("escolher_agente devolve o Rust com --config, --desktop, --bilhete e --log",
+               e_rust and exe == str(rust) and '--desktop "Winlogon"' in linha
+               and f'--bilhete "{servico._arquivo_do_desktop()}"' in linha
+               and f'--config "{conf.caminho_config()}"' in linha
+               and "multipc-kvm-esq-agente-rust.log" in linha, linha)
+        _, linha_py, e_rust = servico.escolher_agente("Winlogon", False, cliente)
+        checar("permitir_rust=False: Python", not e_rust and "--agente" in linha_py)
+        _, linha_py, e_rust = servico.escolher_agente("Default", True, cliente)
+        checar("Default: Python", not e_rust and "--agente" in linha_py)
+        # config ilegivel/estranho: cai no Python em vez de levantar
+        _, linha_py, e_rust = servico.escolher_agente("Winlogon", True, {"agente_rust": True, "pcs": 7})
+        checar("config estranho nao derruba o supervisor: Python", not e_rust and "--agente" in linha_py)
+    finally:
+        servico.agente_rust_ao_lado = real_ao_lado
+
+    # supervisionar: Rust morre ao nascer -> o seguinte e' Python; saida 20 nao desiste do Rust
+    class Proc:
+        def __init__(self, codigo):
+            self.codigo = codigo
+            self.handle = 1
+
+        def Close(self):
+            pass
+
+    def rodar(codigos, desktops):
+        lancamentos: list = []
+        parar = threading.Event()
+        reais = (sessao_win.lancar_na_sessao, sessao_win.esperar, sessao_win.sessao_do_console,
+                 servico._prisao, servico.PAUSA_APOS_FALHA, servico.VIDA_CURTA,
+                 servico.agente_rust_ao_lado, servico._ler_desktop, conf.carregar)
+        it = iter(codigos)
+
+        def lancar(sessao, desktop, exe, linha, o_que="agente", ambiente_extra=None):
+            lancamentos.append((desktop, "kvm-agente" in exe))
+            if len(lancamentos) == len(codigos):
+                parar.set()
+            return Proc(next(it))
+
+        sessao_win.lancar_na_sessao = lancar
+        sessao_win.esperar = lambda p, s: p.codigo
+        sessao_win.sessao_do_console = lambda: 1
+        servico._prisao = lambda: type("J", (), {})()
+        servico.PAUSA_APOS_FALHA = 0.0
+        servico.VIDA_CURTA = 60.0
+        servico.agente_rust_ao_lado = lambda: rust
+        servico._ler_desktop = lambda: desktops.pop(0) if len(desktops) > 1 else desktops[0]
+        conf.carregar = lambda: dict(cliente)
+        try:
+            servico.supervisionar(parar)
+        except Exception:
+            pass  # AssignProcessToJobObject com handle de mentira
+        finally:
+            (sessao_win.lancar_na_sessao, sessao_win.esperar, sessao_win.sessao_do_console,
+             servico._prisao, servico.PAUSA_APOS_FALHA, servico.VIDA_CURTA,
+             servico.agente_rust_ao_lado, servico._ler_desktop, conf.carregar) = reais
+        return lancamentos
+
+    # Winlogon: Rust (morre com 1 ao nascer) -> Winlogon de novo: Python
+    l = rodar([1, 1], ["Winlogon"])
+    checar("Rust que morre ao nascer: o proximo agente e' o de Python", l == [("Winlogon", True), ("Winlogon", False)], str(l))
+    # Rust sai com 20 (troca de desktop) e com 3 (outro motor): nao desiste
+    l = rodar([sessao_win.SAIDA_TROCOU_DESKTOP, 3, 1], ["Winlogon"])
+    checar("saida 20 e saida 3 nao derrubam o Rust; so' a morte de verdade",
+           [r for _, r in l] == [True, True, True], str(l))
+
+
 def teste_processo_sem_janela_nao_trava_no_erro() -> None:
     """Excecao no agente nao pode virar caixa modal num desktop que ninguem ve'
     (v2.7.0: o agente ficou pendurado e o supervisor nunca soube)."""
@@ -4567,6 +4661,7 @@ def main() -> int:
     teste_conexao_muda()
     teste_processo_sem_janela_nao_trava_no_erro()
     teste_agente_reaproveita_a_extracao()
+    teste_agente_rust_no_supervisor()
     teste_config_protegido()
     teste_fotografia_da_queda()
     teste_atualizacao()
