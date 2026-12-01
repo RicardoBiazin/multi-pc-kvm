@@ -16,6 +16,7 @@ Cobre:
     cursor e a mesma saida de borda no `alvo.Alvo` do Python e no agente (com e
     sem "buracos" entre monitores);
   * regras da troca (troca desligada, canto) e a espera pelo servidor;
+  * area de transferencia (texto e imagem) nos dois sentidos, com o DIB igual ao do Pillow;
   * descoberta: servidor que mudou de IP e' achado pelo anuncio UDP (e anuncio falso nao vale);
   * MACs do hello iguais aos do `redes.py`;
   * queda e reconexao; servidor mudo (watchdog de 10 s); recusa do servidor.
@@ -35,7 +36,12 @@ import sys
 import tempfile
 import time
 
+import base64
+import hashlib
+import io
+
 import alvo as alv
+import clipboard_win
 import descoberta
 import protocolo
 import redes
@@ -80,8 +86,11 @@ class Agente:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as u:
             u.bind(("127.0.0.1", 0))
             self.porta_farol = u.getsockname()[1]
+        # Area de transferencia de mentira: nunca o clipboard de quem usa a maquina.
+        self.prancheta = self.pasta / "prancheta"
+        self.prancheta.mkdir()
         comando = [str(exe), "--simular", "--config", str(self.config), "--log", str(self.log),
-                   "--porta-farol", str(self.porta_farol)]
+                   "--porta-farol", str(self.porta_farol), "--prancheta-simulada", str(self.prancheta)]
         if telas:
             comando += ["--telas", telas]
         self.proc = subprocess.Popen(comando, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -405,6 +414,97 @@ def teste_descoberta(exe) -> None:
         a.encerrar()
 
 
+def png_de(pixels: list[tuple[int, int, int]], largura: int, altura: int) -> bytes:
+    from PIL import Image
+    im = Image.new("RGB", (largura, altura))
+    im.putdata(pixels)
+    b = io.BytesIO()
+    im.save(b, "PNG")
+    return b.getvalue()
+
+
+def escritas(a: Agente) -> list[str]:
+    try:
+        return (a.prancheta / "escritas.log").read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+
+
+def esperar_escritas(a: Agente, n: int, prazo: float = 4.0) -> list[str]:
+    fim = time.monotonic() + prazo
+    while time.monotonic() < fim:
+        e = escritas(a)
+        if len(e) >= n:
+            return e
+        time.sleep(0.05)
+    return escritas(a)
+
+
+def receber_clip(a: Agente, prazo: float = 4.0) -> dict | None:
+    """Proxima mensagem `clip` do agente (ignora pong e afins)."""
+    fim = time.monotonic() + prazo
+    while time.monotonic() < fim:
+        m = a.receber(0.3)
+        if m and m.get("t") == "clip":
+            return m
+    return None
+
+
+def teste_area_de_transferencia(exe) -> None:
+    print("area de transferencia (texto e imagem)")
+    a = Agente(exe)
+    try:
+        assert a.aceitar()
+        a.esperar_log(r"sincronizador da area de transferencia no ar")
+        time.sleep(0.5)
+
+        # rede -> PC: texto, com acento e emoji
+        texto = "olá, mundo — ação 👍\nsegunda linha"
+        a.enviar({"t": "clip", "fmt": "texto", "dados": texto})
+        e = esperar_escritas(a, 1)
+        esperado = f"texto {len(texto.encode('utf-8'))} {hashlib.sha256(texto.encode('utf-8')).hexdigest()}"
+        checar("texto da rede e' gravado na area local, byte a byte", e[:1] == [esperado], str(e))
+        checar("o que chegou da rede nao volta como eco", receber_clip(a, 1.5) is None)
+
+        # rede -> PC: imagem. O DIB tem de ser IDENTICO ao que o Pillow/clipboard_win.py faz.
+        pixels = [(i * 7 % 256, i * 13 % 256, i * 29 % 256) for i in range(5 * 3)]
+        png = png_de(pixels, 5, 3)  # 5 de largura: a linha precisa de enchimento
+        a.enviar({"t": "clip", "fmt": "imagem", "dados": base64.b64encode(png).decode()})
+        e = esperar_escritas(a, 2)
+        dib = clipboard_win._png_para_dib(png)
+        esperado = f"dib {len(dib)} {hashlib.sha256(dib).hexdigest()}"
+        checar("imagem da rede vira o MESMO DIB do clipboard_win.py", e[1:2] == [esperado], f"{e[1:2]} != {esperado}")
+
+        # PC -> rede: uma copia local de texto sai pela rede
+        (a.prancheta / "copiar.json").write_text(json.dumps({"fmt": "texto", "dados": "copiado no PC da esquerda"}), encoding="utf-8")
+        m = receber_clip(a)
+        checar("copia local de texto sai como `clip`", m == {"t": "clip", "fmt": "texto", "dados": "copiado no PC da esquerda"}, str(m))
+
+        # PC -> rede: imagem. DIB feito pelo Python, PNG decodificado pelo Pillow aqui.
+        from PIL import Image
+        origem = png_de([(255, 0, 0), (0, 255, 0), (0, 0, 255), (10, 20, 30), (200, 100, 50), (1, 2, 3)], 3, 2)
+        (a.prancheta / "x.dib").write_bytes(clipboard_win._png_para_dib(origem))
+        (a.prancheta / "copiar.json").write_text(json.dumps({"fmt": "imagem", "arquivo": "x.dib"}), encoding="utf-8")
+        m = receber_clip(a)
+        ok = False
+        if m and m.get("fmt") == "imagem":
+            volta = Image.open(io.BytesIO(base64.b64decode(m["dados"]))).convert("RGB")
+            ok = list(volta.getdata()) == list(Image.open(io.BytesIO(origem)).convert("RGB").getdata()) and volta.size == (3, 2)
+        checar("copia local de imagem sai como PNG com os mesmos pixels", ok, str(m)[:120])
+
+        # compartilhar desligado: nada entra, nada sai
+        a.enviar({"t": "opcoes", "opcoes": {"compartilhar_clipboard": False}})
+        time.sleep(0.5)
+        antes = len(escritas(a))
+        a.enviar({"t": "clip", "fmt": "texto", "dados": "nao deve entrar"})
+        (a.prancheta / "copiar.json").write_text(json.dumps({"fmt": "texto", "dados": "nao deve sair"}), encoding="utf-8")
+        checar("compartilhar desligado: nada e' enviado", receber_clip(a, 1.5) is None)
+        checar("compartilhar desligado: nada e' gravado", len(escritas(a)) == antes)
+        checar("o agente nao reclamou de nada", " ERRO " not in a.texto_do_log(), a.texto_do_log()[-300:])
+    finally:
+        a.encerrar()
+
+
 def teste_queda_e_reconexao(exe) -> None:
     print("queda, reconexao, servidor mudo e recusa")
     a = Agente(exe)
@@ -468,6 +568,7 @@ def main() -> int:
     teste_regras_e_espera(exe)
     teste_diferencial(exe, args.rodadas, args.semente)
     teste_descoberta(exe)
+    teste_area_de_transferencia(exe)
     if not args.rapido:
         teste_queda_e_reconexao(exe)
     teste_encerra_limpo(exe)

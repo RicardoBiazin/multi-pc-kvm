@@ -7,7 +7,7 @@
 //! cursor vai e' o servidor, que tem o layout.
 //!
 //! O que ainda nao faz (cai em "ignorado" no log, sem derrubar a conexao):
-//! area de transferencia (`clip`, `arq`), audio, comando bidirecional (hooks do
+//! arquivos pela area de transferencia (`arq`), audio, comando bidirecional (hooks do
 //! teclado e do mouse locais), energia (`energia`: desligar/hibernar sao
 //! destrutivos, so' entram com teste proprio), cursor virtual e gravar o layout recebido em disco (quem escreve o config e' a
 //! janela em Python).
@@ -25,6 +25,7 @@ use crate::descoberta::Descoberta;
 use crate::geometria::Monitor;
 use crate::injetor::Injetor;
 use crate::politica::Politica;
+use crate::prancheta::{Area, Conteudo, Sincronizador};
 use crate::protocolo::{self, Conexao, Erro};
 use crate::redes;
 use crate::tela;
@@ -72,6 +73,10 @@ pub struct Cliente {
     simular: bool,
     /// Escuta do farol: acha o servidor que mudou de IP. `None` = sem descoberta.
     descoberta: Option<Descoberta>,
+    /// A area de transferencia deste PC (Windows ou de mentira, nos testes).
+    area: Arc<dyn Area>,
+    /// O sincronizador da conexao atual (nasce e morre com ela).
+    sinc: Option<Arc<Sincronizador>>,
     avisos: std::collections::HashMap<String, Instant>,
     pub ultimo_erro: String,
 }
@@ -85,6 +90,7 @@ impl Cliente {
         parar: Arc<AtomicBool>,
         simular: bool,
         descoberta: Option<Descoberta>,
+        area: Arc<dyn Area>,
     ) -> Self {
         let politica = Politica::de_json(Some(&cfg.opcoes));
         let (x0, y0, largura, altura) = geometria;
@@ -102,6 +108,8 @@ impl Cliente {
             acordado: tela::ManterAcordado::default(),
             simular,
             descoberta,
+            area,
+            sinc: None,
             avisos: Default::default(),
             ultimo_erro: String::new(),
         }
@@ -224,6 +232,18 @@ impl Cliente {
                 .expect("thread do vigia")
         };
 
+        // Um sincronizador por conexao: cada queda leva o dele junto.
+        let sinc = Arc::new(Sincronizador::new(
+            self.area.clone(),
+            Box::new({
+                let conn = conn.clone();
+                move |m| conn.enviar(m).map_err(|e| e.to_string())
+            }),
+        ));
+        sinc.compartilhar.store(self.politica.compartilhar_clipboard, Ordering::SeqCst);
+        let fio_sinc = sinc.iniciar(fim.clone());
+        self.sinc = Some(sinc);
+
         let mut espera = ESPERA_RECONEXAO;
         while !self.parado() {
             let msg = match conn.receber() {
@@ -262,6 +282,8 @@ impl Cliente {
         fim.store(true, Ordering::SeqCst);
         conn.fechar("");
         let _ = vigia.join();
+        let _ = fio_sinc.join();
+        self.sinc = None;
         espera
     }
 
@@ -305,6 +327,9 @@ impl Cliente {
     fn aplicar_opcoes(&mut self, d: Option<&Value>, conectado: bool) {
         let Some(d) = d.filter(|d| !d.is_null()) else { return };
         self.politica.atualizar(d);
+        if let Some(sinc) = &self.sinc {
+            sinc.compartilhar.store(self.politica.compartilhar_clipboard, Ordering::SeqCst);
+        }
         if conectado && self.politica.bloquear_protetor {
             self.acordado.ligar();
         } else {
@@ -362,8 +387,16 @@ impl Cliente {
                 self.encerrar_remoto();
                 return Ok(());
             }
+            "clip" => {
+                match (Conteudo::de_msg(msg), &self.sinc) {
+                    (Some(c), Some(sinc)) => sinc.aplicar(&c),
+                    // Arquivos chegam como `arq` + um `clip` final: ainda nao feitos.
+                    _ => depurar!("cliente", "clip de formato que o agente Rust ainda nao aplica"),
+                }
+                return Ok(());
+            }
             // Ainda nao feitos neste agente: o Python/servidor segue valendo.
-            "clip" | "arq" | "audio_envia" | "comando" | "devolver" | "energia" => {
+            "arq" | "audio_envia" | "comando" | "devolver" | "energia" => {
                 depurar!("cliente", "mensagem '{tipo}' ignorada (nao implementada no agente Rust)");
                 return Ok(());
             }

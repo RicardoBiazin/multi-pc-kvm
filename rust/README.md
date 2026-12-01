@@ -6,7 +6,7 @@ de configuração, o supervisor do início automático e o papel de servidor
 continuam em Python. Um agente Rust conversa com um servidor Python sem que ele
 perceba a diferença.
 
-**Estado: v0.2.0, papel CLIENTE (receber e injetar). Ainda não substitui nada**
+**Estado: v0.3.0, papel CLIENTE (receber e injetar). Ainda não substitui nada**
 — o `MultiPC-KVM.exe` não o usa. Nada aqui altera o programa que vai nos Releases.
 
 ## Por que
@@ -15,7 +15,7 @@ Medido em 01/12/2026, nesta máquina (Windows 11):
 
 | | agente Python (PyInstaller `--onefile`) | kvm-agente (Rust, release) |
 |---|---|---|
-| tamanho do executável | 26,2 MB | **0,63 MB** (663 KB; era 0,58 MB antes do farol) |
+| tamanho do executável | 26,2 MB | **0,85 MB** (885 760 B; 0,58 MB na 0.1.0, antes do farol e da imagem) |
 | do lançamento até conectado e com handshake feito | ~10 s medidos ao desbloquear a tela | **38 ms** |
 | memória (working set), conectado | — | 7,4 MB |
 | precisa de Python, venv, `_MEI` extraído em `%TEMP%` | sim (e já foi apagado por baixo) | não |
@@ -35,10 +35,15 @@ direito sem prefixo, numpad por virtual-key), `bloquear`, "manter acordado",
 watchdog de servidor mudo (10 s), reconexão a cada 3 s, **descoberta do
 servidor** pelo farol UDP (se o IP do layout não responde mas o servidor se
 anuncia em outro, vai nele; `descoberta.rs`, só escuta) e **MACs das placas no
-hello** para o Wake-on-LAN do servidor (`redes.rs`).
+hello** para o Wake-on-LAN do servidor (`redes.rs`), e **área de transferência
+de texto e imagem** nos dois sentidos (`prancheta.rs`, `imagem.rs`): polling da
+sequência a cada 0,3 s, sem eco, opção `compartilhar_clipboard`, PNG ≤ 8 MB, e
+o DIB que grava é **byte a byte o do Pillow** (testado).
 
 **Ainda NÃO faz** (cai em "ignorado", sem derrubar a conexão):
-área de transferência (`clip`, `arq`), áudio, comando bidirecional (os hooks do
+arquivos pela área de transferência (`arq`: pasta de recebidos, CF_HDROP),
+leitura de clipboard publicado por OLE (`DataObject`) e a leitura como SYSTEM pelo
+usuário logado, áudio, comando bidirecional (os hooks do
 teclado/mouse *deste* PC), energia (desligar/hibernar: destrutivo, só entra com
 teste próprio), cursor virtual,
 gravar o layout recebido no `config.json` (só em memória),
@@ -51,8 +56,9 @@ usuário com `scoop install mingw rustup` e `rustup default stable-x86_64-pc-win
 
 ```
 cd rust
-cargo test                    # 32 testes unitários (geometria, alvo, política, protocolo, injetor, redes, descoberta)
+cargo test                    # 43 testes unitários (geometria, alvo, política, protocolo, injetor, redes, descoberta, imagem, prancheta)
 cargo test -- --ignored       # injeta no cursor REAL e o devolve (precisa de sessão interativa)
+$env:KVM_TESTE_CLIPBOARD_REAL=1; cargo test -- --ignored clipboard_real   # SOBRESCREVE o clipboard (devolve texto/imagem)
 cargo build --release         # rust\target\release\kvm-agente.exe
 
 cd ..
@@ -61,7 +67,7 @@ cd ..
 ```
 
 `teste_agente_rust.py` sobe um servidor de mentira (porta livre, **não** a 24810,
-nada de hooks, nada de área de transferência) com o `protocolo.aceitar` real do
+nada de hooks, área de transferência de mentira em arquivos) com o `protocolo.aceitar` real do
 Python e roda o agente em `--simular`. Inclui um teste **diferencial**: milhares
 de movimentos aleatórios, em um monitor, dois com "buraco" e um à esquerda do
 principal, dão exatamente o mesmo cursor e a mesma saída de borda no `alvo.Alvo`
@@ -75,6 +81,7 @@ kvm-agente.exe --config C:\x.json    outro config
 kvm-agente.exe --log C:\x.log        onde escrever o log
 kvm-agente.exe --sem-descoberta     não escuta o farol UDP (porta 24811)
 kvm-agente.exe --porta-farol N       outra porta do farol (testes; a real é 24811)
+kvm-agente.exe --simular --prancheta-simulada PASTA   clipboard de mentira comandado por arquivos (testes)
 kvm-agente.exe --simular             não injeta nada: só registra o que injetaria
 kvm-agente.exe --simular --telas "0,0,1920,1080;1920,0,1280,720"   monitores de mentira (testes)
 kvm-agente.exe -v | --versao

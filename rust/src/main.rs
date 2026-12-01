@@ -6,6 +6,7 @@
 //!     kvm-agente.exe --simular --telas "0,0,1920,1080;1920,0,1280,720"
 //!                                         monitores de mentira (so' com --simular; testes)
 //!     kvm-agente.exe --sem-descoberta     nao escuta o farol UDP (nao acha servidor que mudou de IP)
+//!     kvm-agente.exe --prancheta-simulada P  (com --simular) area de transferencia de mentira em P
 //!     kvm-agente.exe --log C:\x.log       onde escrever o log
 //!     kvm-agente.exe -v                   log detalhado
 //!
@@ -16,8 +17,10 @@ mod cliente;
 mod config;
 mod descoberta;
 mod geometria;
+mod imagem;
 mod injetor;
 mod politica;
+mod prancheta;
 mod protocolo;
 mod redes;
 mod registro;
@@ -46,6 +49,8 @@ struct Argumentos {
     /// Porta do farol (so' testes: a real e' a 24811, usada pelo KVM em producao).
     porta_farol: u16,
     sem_descoberta: bool,
+    /// Pasta que comanda a area de transferencia de mentira (so' com --simular; testes).
+    prancheta_simulada: Option<PathBuf>,
     telas: Option<Vec<(i32, i32, i32, i32)>>,
     verboso: bool,
     versao: bool,
@@ -66,7 +71,7 @@ fn ler_telas(texto: &str) -> Result<Vec<(i32, i32, i32, i32)>, String> {
 }
 
 fn ler_argumentos() -> Result<Argumentos, String> {
-    let mut a = Argumentos { config: None, log: None, simular: false, porta_farol: descoberta::PORTA, sem_descoberta: false, telas: None, verboso: false, versao: false };
+    let mut a = Argumentos { config: None, log: None, simular: false, porta_farol: descoberta::PORTA, sem_descoberta: false, prancheta_simulada: None, telas: None, verboso: false, versao: false };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -77,6 +82,9 @@ fn ler_argumentos() -> Result<Argumentos, String> {
                 a.porta_farol = it.next().and_then(|p| p.parse().ok()).ok_or("--porta-farol pede um numero de porta")?
             }
             "--sem-descoberta" => a.sem_descoberta = true,
+            "--prancheta-simulada" => {
+                a.prancheta_simulada = Some(it.next().ok_or("--prancheta-simulada pede uma pasta")?.into())
+            }
             "--telas" => a.telas = Some(ler_telas(&it.next().ok_or("--telas pede a lista")?)?),
             "-v" | "--verboso" => a.verboso = true,
             "--versao" => a.versao = true,
@@ -167,7 +175,18 @@ fn main() -> ExitCode {
         Box::new(injetor::InjetorWin32::new())
     };
     let descoberta = if args.sem_descoberta { None } else { descoberta::Descoberta::iniciar(args.porta_farol) };
-    let mut c = cliente::Cliente::new(cfg, injetor, geometria, retangulos, parar, args.simular, descoberta);
+    // Simulado, a area de transferencia tambem e' de mentira: o teste nunca mexe
+    // no clipboard de quem estiver usando a maquina.
+    let area: Arc<dyn prancheta::Area> = match (&args.prancheta_simulada, args.simular) {
+        (Some(pasta), true) => Arc::new(prancheta::AreaSimulada::new(pasta.clone())),
+        (Some(_), false) => {
+            eprintln!("--prancheta-simulada so' vale com --simular");
+            return ExitCode::from(2);
+        }
+        (None, true) => Arc::new(prancheta::AreaSimulada::new(std::env::temp_dir().join("kvm-agente-prancheta-simulada"))),
+        (None, false) => Arc::new(prancheta::AreaWin32),
+    };
+    let mut c = cliente::Cliente::new(cfg, injetor, geometria, retangulos, parar, args.simular, descoberta, area);
     c.executar();
     info!("app", "encerrado");
     ExitCode::SUCCESS

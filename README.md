@@ -632,7 +632,7 @@ condições.
 
 ## Agente em Rust (experimento)
 
-Em [`rust/`](rust/README.md) há uma reescrita do **agente** (o processo que recebe o teclado e o mouse) em Rust: 0,63 MB contra 26 MB do `.exe`, conectado em ~40 ms (v0.2.0: acha o servidor que mudou de IP pelo farol e manda os MACs para o Wake-on-LAN). Fala o mesmo protocolo e já conversa com o servidor em Python, mas **ainda não substitui nada** — este `.exe` não o usa. Testes: `.venv\Scripts\python.exe teste_agente_rust.py` (usa o `protocolo.py` e o `alvo.py` como gabarito).
+Em [`rust/`](rust/README.md) há uma reescrita do **agente** (o processo que recebe o teclado e o mouse) em Rust: 0,85 MB contra 26 MB do `.exe`, conectado em ~40 ms (v0.3.0: acha o servidor que mudou de IP pelo farol, manda os MACs para o Wake-on-LAN e leva texto e imagem da área de transferência). Fala o mesmo protocolo e já conversa com o servidor em Python, mas **ainda não substitui nada** — este `.exe` não o usa. Testes: `.venv\Scripts\python.exe teste_agente_rust.py` (usa o `protocolo.py` e o `alvo.py` como gabarito).
 
 ## Limitações conhecidas
 
