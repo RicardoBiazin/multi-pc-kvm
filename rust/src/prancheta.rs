@@ -1,7 +1,7 @@
 //! Area de transferencia: texto (CF_UNICODETEXT) e imagem (CF_DIB). Porta de
-//! `clipboard_win.py` -- SEM arquivos (CF_HDROP / mensagens `arq`), SEM o plano B
-//! por OLE e SEM o truque do usuario logado quando o agente e' SYSTEM; ver
-//! "O que ainda nao faz" no README.
+//! `clipboard_win.py` -- SEM o plano B por OLE e SEM o truque do usuario logado
+//! para LER arquivos quando o agente e' SYSTEM; ver "O que ainda nao faz" no README.
+//! Arquivos (CF_HDROP) vao e voltam por `arquivos.rs`.
 //!
 //! A deteccao de mudanca e' por polling de `GetClipboardSequenceNumber` (0,3 s):
 //! mais simples que `AddClipboardFormatListener` (pediria uma janela oculta com
@@ -23,6 +23,7 @@ use base64::engine::general_purpose::STANDARD as B64;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use crate::arquivos::{self, Recepcao};
 use crate::imagem;
 use crate::{aviso, depurar, info};
 
@@ -39,6 +40,8 @@ pub enum Conteudo {
     Texto(String),
     /// PNG.
     Imagem(Vec<u8>),
+    /// Caminhos locais (CF_HDROP). Nao viajam em `clip`: o conteudo vai em `arq`.
+    Arquivos(Vec<String>),
 }
 
 impl Conteudo {
@@ -46,14 +49,17 @@ impl Conteudo {
         match m.get("fmt")?.as_str()? {
             "texto" => Some(Conteudo::Texto(m.get("dados")?.as_str()?.to_string())),
             "imagem" => B64.decode(m.get("dados")?.as_str()?).ok().map(Conteudo::Imagem),
+            // `arquivos` nao chega em `clip` da rede: so' o `Recepcao` o produz, ao fim de um `arq`.
             _ => None,
         }
     }
 
-    pub fn para_msg(&self) -> Value {
+    /// A mensagem `clip`; `None` para arquivos (que vao como uma serie de `arq`).
+    pub fn para_msg(&self) -> Option<Value> {
         match self {
-            Conteudo::Texto(t) => json!({"t": "clip", "fmt": "texto", "dados": t}),
-            Conteudo::Imagem(p) => json!({"t": "clip", "fmt": "imagem", "dados": B64.encode(p)}),
+            Conteudo::Texto(t) => Some(json!({"t": "clip", "fmt": "texto", "dados": t})),
+            Conteudo::Imagem(p) => Some(json!({"t": "clip", "fmt": "imagem", "dados": B64.encode(p)})),
+            Conteudo::Arquivos(_) => None,
         }
     }
 
@@ -61,6 +67,7 @@ impl Conteudo {
         match self {
             Conteudo::Texto(_) => "texto",
             Conteudo::Imagem(_) => "imagem",
+            Conteudo::Arquivos(_) => "arquivos",
         }
     }
 
@@ -73,6 +80,9 @@ impl Conteudo {
             Conteudo::Texto(t) => h.update(t.as_bytes()),
             // Como no Python, o que entra no hash e' o base64 em texto.
             Conteudo::Imagem(p) => h.update(B64.encode(p).as_bytes()),
+            // A impressao e' dos CAMINHOS, nao do conteudo: ler MB de arquivo a cada
+            // 0,3 s so' para calcular hash seria absurdo.
+            Conteudo::Arquivos(c) => h.update(c.join("\0").as_bytes()),
         }
         h.finalize().iter().map(|b| format!("{b:02x}")).collect()
     }
@@ -162,11 +172,15 @@ mod win {
             unsafe {
                 // CF_HDROP vem antes do texto: copiar arquivo no Explorer costuma
                 // deixar tambem o caminho como texto, e mandar o caminho no lugar do
-                // arquivo seria inutil do outro lado. Arquivos ainda nao atravessam
-                // neste agente; nao mandamos o texto no lugar.
+                // arquivo seria inutil do outro lado.
                 if IsClipboardFormatAvailable(CF_HDROP) != 0 {
-                    depurar!("prancheta", "arquivos na area de transferencia: ainda nao sei levar");
-                    return Ok(None);
+                    let h = GetClipboardData(CF_HDROP);
+                    if !h.is_null() {
+                        let caminhos = bytes_de(h).map(|b| arquivos::ler_hdrop(&b)).unwrap_or_default();
+                        if !caminhos.is_empty() {
+                            return Ok(Some(Conteudo::Arquivos(caminhos)));
+                        }
+                    }
                 }
                 if IsClipboardFormatAvailable(CF_UNICODETEXT) != 0 {
                     let h = GetClipboardData(CF_UNICODETEXT);
@@ -262,6 +276,7 @@ mod win {
                     (CF_UNICODETEXT, b)
                 }
                 Conteudo::Imagem(png) => (CF_DIB, imagem::png_para_dib(png)?),
+                Conteudo::Arquivos(c) => (CF_HDROP, arquivos::montar_hdrop(c)),
             };
             let mut ultimo = String::new();
             for n in 0..3 {
@@ -335,6 +350,9 @@ impl AreaSimulada {
                 .and_then(|a| std::fs::read(self.pasta.join(a)).ok())
                 .and_then(|dib| imagem::dib_para_png(&dib).ok())
                 .map(Conteudo::Imagem),
+            Some("arquivos") => v.get("caminhos").and_then(Value::as_array).map(|a| {
+                Conteudo::Arquivos(a.iter().filter_map(Value::as_str).map(|c| self.pasta.join(c).to_string_lossy().into_owned()).collect())
+            }),
             _ => None,
         };
         e.sequencia += 1;
@@ -358,6 +376,18 @@ impl Area for AreaSimulada {
             Conteudo::Imagem(png) => {
                 let dib = imagem::png_para_dib(png)?;
                 format!("dib {} {}", dib.len(), hex(&Sha256::digest(&dib)))
+            }
+            // um item por arquivo: `nome:tamanho:sha256-do-conteudo`
+            Conteudo::Arquivos(caminhos) => {
+                let itens: Vec<String> = caminhos
+                    .iter()
+                    .map(|c| {
+                        let b = std::fs::read(c).unwrap_or_default();
+                        let nome = std::path::Path::new(c).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                        format!("{nome}:{}:{}", b.len(), hex(&Sha256::digest(&b)))
+                    })
+                    .collect();
+                format!("arquivos {} {}", caminhos.len(), itens.join(" "))
             }
         };
         let mut f = std::fs::OpenOptions::new()
@@ -394,6 +424,7 @@ pub struct Sincronizador {
     area: Arc<dyn Area>,
     enviar: Enviar,
     estado: Mutex<Estado>,
+    recepcao: Mutex<Recepcao>,
     /// Opcao "compartilhar area de transferencia". Desligada, nada sai deste PC e
     /// nada que chega e' gravado nele -- a thread segue de pe', para religar sem
     /// reconectar.
@@ -407,6 +438,7 @@ impl Sincronizador {
             area,
             enviar,
             estado: Mutex::new(Estado::default()),
+            recepcao: Mutex::new(Recepcao::default()),
             compartilhar: AtomicBool::new(true),
             falhas: Mutex::new(0),
         }
@@ -414,6 +446,18 @@ impl Sincronizador {
 
     fn estado(&self) -> std::sync::MutexGuard<'_, Estado> {
         self.estado.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Chamado pela thread de rede quando chega um `arq`. O clipboard so' e' tocado
+    /// na ultima mensagem -- antes disso nao ha' arquivo inteiro para colar.
+    pub fn aplicar_arquivo(&self, msg: &Value) {
+        if !self.compartilhar.load(Ordering::SeqCst) {
+            return;
+        }
+        let prontos = self.recepcao.lock().unwrap_or_else(|e| e.into_inner()).aplicar(msg);
+        if let Some(caminhos) = prontos {
+            self.aplicar(&Conteudo::Arquivos(caminhos.iter().map(|p| p.to_string_lossy().into_owned()).collect()));
+        }
     }
 
     /// Chamado pela thread de rede quando chega um `clip`.
@@ -457,6 +501,25 @@ impl Sincronizador {
         Ok(None)
     }
 
+    /// Manda a selecao em blocos. Nada e' enviado se `preparar` recusar (isso nao e'
+    /// falha: o motivo vai para o log e a impressao fica, para nao insistir).
+    fn enviar_arquivos(&self, caminhos: &[String], parar: &AtomicBool) -> Result<(), String> {
+        let (lista, total) = match arquivos::preparar(caminhos, &arquivos::pasta_de_recebidos()) {
+            Ok(r) => r,
+            Err(motivo) => {
+                if !motivo.is_empty() {
+                    info!("arquivos", "nao vou mandar os arquivos: {motivo}");
+                }
+                return Ok(());
+            }
+        };
+        // O identificador nomeia a pasta no outro lado; o relogio basta, porque ha'
+        // uma transferencia por vez e ela e' curta.
+        let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+        info!("arquivos", "enviando {} arquivo(s), {:.1} MB", lista.len(), total as f64 / 1e6);
+        arquivos::enviar_arquivos(&lista, total, &format!("{ms:x}"), &*self.enviar, parar)
+    }
+
     /// Um ciclo do poller. Separado do laco para os testes poderem dirigi-lo.
     pub fn ciclo(&self, parar: &AtomicBool) -> Result<(), String> {
         let sequencia = self.area.sequencia();
@@ -490,7 +553,11 @@ impl Sincronizador {
             e.ultima = marca.clone();
         }
         let c = lido.expect("conferido acima");
-        match (self.enviar)(&c.para_msg()) {
+        let enviado = match &c {
+            Conteudo::Arquivos(caminhos) => self.enviar_arquivos(caminhos, parar),
+            outro => (self.enviar)(&outro.para_msg().expect("texto e imagem tem mensagem")),
+        };
+        match enviado {
             Ok(()) => {
                 info!("prancheta", "area de transferencia enviada ({})", c.rotulo());
                 Ok(())
@@ -684,9 +751,9 @@ mod testes {
     #[test]
     fn mensagem_de_rede_vai_e_volta() {
         let t = Conteudo::Texto("ação 👍".into());
-        assert_eq!(Conteudo::de_msg(&t.para_msg()), Some(t));
+        assert_eq!(Conteudo::de_msg(&t.para_msg().unwrap()), Some(t));
         let i = Conteudo::Imagem(vec![1, 2, 3]);
-        assert_eq!(Conteudo::de_msg(&i.para_msg()), Some(i));
+        assert_eq!(Conteudo::de_msg(&i.para_msg().unwrap()), Some(i));
         assert_eq!(Conteudo::de_msg(&json!({"fmt": "arquivos"})), None);
     }
 }
@@ -737,6 +804,11 @@ mod testes_reais {
         a.escrever(&Conteudo::Imagem(png.clone())).expect("escrever imagem");
         let Some(Conteudo::Imagem(volta)) = a.ler().unwrap() else { panic!("sem imagem") };
         assert_eq!(imagem::png_para_dib(&volta).unwrap(), imagem::png_para_dib(&png).unwrap(), "mesmos pixels");
+
+        // arquivos: CF_HDROP vai e volta
+        let lista = vec!["C:\\Windows\\win.ini".to_string(), "C:\\Windows\\ação 👍.txt".to_string()];
+        a.escrever(&Conteudo::Arquivos(lista.clone())).expect("escrever arquivos");
+        assert_eq!(a.ler().unwrap(), Some(Conteudo::Arquivos(lista)));
 
         // o Sincronizador fecha o circuito: uma copia "local" sai pela rede, o eco nao
         let enviados = Arc::new(Mutex::new(Vec::new()));

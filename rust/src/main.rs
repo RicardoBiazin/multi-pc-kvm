@@ -13,6 +13,7 @@
 //! Conversa com o servidor em Python pelo MESMO protocolo (ver `protocolo.rs`).
 
 mod alvo;
+mod arquivos;
 mod cliente;
 mod config;
 mod descoberta;
@@ -23,6 +24,7 @@ mod politica;
 mod prancheta;
 mod protocolo;
 mod redes;
+mod sessao;
 mod registro;
 mod tela;
 
@@ -51,6 +53,8 @@ struct Argumentos {
     sem_descoberta: bool,
     /// Pasta que comanda a area de transferencia de mentira (so' com --simular; testes).
     prancheta_simulada: Option<PathBuf>,
+    /// Onde gravar os arquivos recebidos (so' testes; o normal e' o %APPDATA% de quem cola).
+    pasta_recebidos: Option<PathBuf>,
     telas: Option<Vec<(i32, i32, i32, i32)>>,
     verboso: bool,
     versao: bool,
@@ -71,7 +75,7 @@ fn ler_telas(texto: &str) -> Result<Vec<(i32, i32, i32, i32)>, String> {
 }
 
 fn ler_argumentos() -> Result<Argumentos, String> {
-    let mut a = Argumentos { config: None, log: None, simular: false, porta_farol: descoberta::PORTA, sem_descoberta: false, prancheta_simulada: None, telas: None, verboso: false, versao: false };
+    let mut a = Argumentos { config: None, log: None, simular: false, porta_farol: descoberta::PORTA, sem_descoberta: false, prancheta_simulada: None, pasta_recebidos: None, telas: None, verboso: false, versao: false };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -82,6 +86,7 @@ fn ler_argumentos() -> Result<Argumentos, String> {
                 a.porta_farol = it.next().and_then(|p| p.parse().ok()).ok_or("--porta-farol pede um numero de porta")?
             }
             "--sem-descoberta" => a.sem_descoberta = true,
+            "--pasta-recebidos" => a.pasta_recebidos = Some(it.next().ok_or("--pasta-recebidos pede uma pasta")?.into()),
             "--prancheta-simulada" => {
                 a.prancheta_simulada = Some(it.next().ok_or("--prancheta-simulada pede uma pasta")?.into())
             }
@@ -175,6 +180,9 @@ fn main() -> ExitCode {
         Box::new(injetor::InjetorWin32::new())
     };
     let descoberta = if args.sem_descoberta { None } else { descoberta::Descoberta::iniciar(args.porta_farol) };
+    if let Some(p) = &args.pasta_recebidos {
+        arquivos::forcar_pasta_de_recebidos(p.clone());
+    }
     // Simulado, a area de transferencia tambem e' de mentira: o teste nunca mexe
     // no clipboard de quem estiver usando a maquina.
     let area: Arc<dyn prancheta::Area> = match (&args.prancheta_simulada, args.simular) {

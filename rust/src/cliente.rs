@@ -7,7 +7,7 @@
 //! cursor vai e' o servidor, que tem o layout.
 //!
 //! O que ainda nao faz (cai em "ignorado" no log, sem derrubar a conexao):
-//! arquivos pela area de transferencia (`arq`), audio, comando bidirecional (hooks do
+//! audio, comando bidirecional (hooks do
 //! teclado e do mouse locais), energia (`energia`: desligar/hibernar sao
 //! destrutivos, so' entram com teste proprio), cursor virtual e gravar o layout recebido em disco (quem escreve o config e' a
 //! janela em Python).
@@ -395,8 +395,14 @@ impl Cliente {
                 }
                 return Ok(());
             }
+            "arq" => {
+                if let Some(sinc) = &self.sinc {
+                    sinc.aplicar_arquivo(msg);
+                }
+                return Ok(());
+            }
             // Ainda nao feitos neste agente: o Python/servidor segue valendo.
-            "arq" | "audio_envia" | "comando" | "devolver" | "energia" => {
+            "audio_envia" | "comando" | "devolver" | "energia" => {
                 depurar!("cliente", "mensagem '{tipo}' ignorada (nao implementada no agente Rust)");
                 return Ok(());
             }

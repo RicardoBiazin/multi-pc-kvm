@@ -17,6 +17,7 @@ Cobre:
     sem "buracos" entre monitores);
   * regras da troca (troca desligada, canto) e a espera pelo servidor;
   * area de transferencia (texto e imagem) nos dois sentidos, com o DIB igual ao do Pillow;
+  * arquivos pela area de transferencia (remetente e Recepcao do Python como gabarito);
   * descoberta: servidor que mudou de IP e' achado pelo anuncio UDP (e anuncio falso nao vale);
   * MACs do hello iguais aos do `redes.py`;
   * queda e reconexao; servidor mudo (watchdog de 10 s); recusa do servidor.
@@ -41,6 +42,7 @@ import hashlib
 import io
 
 import alvo as alv
+import arquivos
 import clipboard_win
 import descoberta
 import protocolo
@@ -90,7 +92,8 @@ class Agente:
         self.prancheta = self.pasta / "prancheta"
         self.prancheta.mkdir()
         comando = [str(exe), "--simular", "--config", str(self.config), "--log", str(self.log),
-                   "--porta-farol", str(self.porta_farol), "--prancheta-simulada", str(self.prancheta)]
+                   "--porta-farol", str(self.porta_farol), "--prancheta-simulada", str(self.prancheta),
+                   "--pasta-recebidos", str(self.pasta / "recebidos")]
         if telas:
             comando += ["--telas", telas]
         self.proc = subprocess.Popen(comando, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -505,6 +508,96 @@ def teste_area_de_transferencia(exe) -> None:
         a.encerrar()
 
 
+def sha(b: bytes) -> str:
+    return hashlib.sha256(b).hexdigest()
+
+
+def teste_arquivos(exe) -> None:
+    print("arquivos pela area de transferencia")
+    a = Agente(exe)
+    origem = a.pasta / "origem"
+    origem.mkdir()
+    recebidos = a.pasta / "recebidos"
+    try:
+        assert a.aceitar()
+        a.esperar_log(r"sincronizador da area de transferencia no ar")
+        time.sleep(0.5)
+
+        # rede -> PC, usando o REMETENTE do Python (arquivos.mensagens): 2 blocos + vazio + acento
+        grande = bytes((i * 7) % 256 for i in range(arquivos.BLOCO + 54321))
+        conteudo = {"grande.bin": grande, "vazio.txt": b"", "ação — 👍.txt": "olá".encode("utf-8")}
+        caminhos = []
+        for nome, dados in conteudo.items():
+            (origem / nome).write_bytes(dados)
+            caminhos.append(origem / nome)
+        total = sum(len(d) for d in conteudo.values())
+        for m in arquivos.mensagens(caminhos, total, "teste1"):
+            a.enviar(m)
+        e = esperar_escritas(a, 1, 6)
+        esperado = "arquivos 3 " + " ".join(f"{n}:{len(d)}:{sha(d)}" for n, d in conteudo.items())
+        checar("arquivos do remetente do Python chegam inteiros (varios blocos, vazio, acento)", e[:1] == [esperado], str(e)[:300])
+        checar("gravados na pasta de recebidos, numa subpasta com o id", (recebidos / "teste1" / "grande.bin").is_file())
+
+        # o que chegou nao volta (ping-pong)
+        (a.prancheta / "copiar.json").write_text(json.dumps(
+            {"fmt": "arquivos", "caminhos": [str(recebidos / "teste1" / "grande.bin")]}), encoding="utf-8")
+        checar("arquivos que acabaram de chegar nao sao devolvidos", receber_arq(a, 1.5) == [])
+
+        # nome e id maliciosos nao escapam da pasta de recebidos
+        a.enviar({"t": "arq", "e": "inicio", "id": r"..\..\fugiu", "total": 3, "itens": [{"nome": r"..\..\ruim.txt", "tam": 3}]})
+        a.enviar({"t": "arq", "e": "bloco", "id": r"..\..\fugiu", "i": 0, "dados": base64.b64encode(b"abc").decode()})
+        a.enviar({"t": "arq", "e": "fim", "id": r"..\..\fugiu"})
+        esperar_escritas(a, 2, 4)
+        checar("id e nome com ..\ ficam dentro da pasta de recebidos",
+               (recebidos / "fugiu" / "ruim.txt").read_bytes() == b"abc" if (recebidos / "fugiu" / "ruim.txt").exists() else False)
+        checar("e nada foi gravado fora dela", not (a.pasta / "ruim.txt").exists() and not (a.pasta.parent / "ruim.txt").exists())
+
+        # PC -> rede: uma selecao local sai em blocos, e o Recepcao DO PYTHON a remonta
+        saida = a.pasta / "saida"
+        saida.mkdir()
+        envio = {"um.bin": bytes((i * 13) % 256 for i in range(arquivos.BLOCO + 100)), "dois.txt": "segundo ação".encode("utf-8")}
+        for nome, dados in envio.items():
+            (saida / nome).write_bytes(dados)
+        (a.prancheta / "copiar.json").write_text(json.dumps(
+            {"fmt": "arquivos", "caminhos": [str(saida / n) for n in envio]}), encoding="utf-8")
+        msgs = receber_arq(a, 6, fim=True)
+        checar("selecao local sai como inicio + blocos + fim", bool(msgs) and msgs[0]["e"] == "inicio" and msgs[-1]["e"] == "fim",
+               str([m.get("e") for m in msgs]))
+        destino = a.pasta / "recebidos-do-python"
+        original = arquivos.pasta_de_recebidos
+        arquivos.pasta_de_recebidos = lambda: destino.mkdir(exist_ok=True) or destino  # nunca o %APPDATA% de verdade
+        try:
+            r = arquivos.Recepcao()
+            prontos = None
+            for m in msgs:
+                prontos = r.aplicar(m) or prontos
+        finally:
+            arquivos.pasta_de_recebidos = original
+        ok = prontos is not None and {c.name: c.read_bytes() for c in prontos} == envio
+        checar("o Recepcao do Python remonta os mesmos bytes", ok, str(prontos))
+
+        # pasta e' recusada, sem derrubar nada
+        (a.prancheta / "copiar.json").write_text(json.dumps({"fmt": "arquivos", "caminhos": [str(saida)]}), encoding="utf-8")
+        checar("pasta selecionada: nada e' enviado", receber_arq(a, 1.5) == [])
+        checar("pasta selecionada: o motivo vai para o log", a.esperar_log(r"e' uma pasta", 2) is not None)
+        checar("o agente nao reclamou de erro", " ERRO " not in a.texto_do_log(), a.texto_do_log()[-300:])
+    finally:
+        a.encerrar()
+
+
+def receber_arq(a: Agente, prazo: float, fim: bool = False) -> list[dict]:
+    """Mensagens `arq` do agente; com `fim`, para ao ver o fim da transferencia."""
+    achadas = []
+    limite = time.monotonic() + prazo
+    while time.monotonic() < limite:
+        m = a.receber(0.3)
+        if m and m.get("t") == "arq":
+            achadas.append(m)
+            if fim and m.get("e") in ("fim", "aborta"):
+                break
+    return achadas
+
+
 def teste_queda_e_reconexao(exe) -> None:
     print("queda, reconexao, servidor mudo e recusa")
     a = Agente(exe)
@@ -569,6 +662,7 @@ def main() -> int:
     teste_diferencial(exe, args.rodadas, args.semente)
     teste_descoberta(exe)
     teste_area_de_transferencia(exe)
+    teste_arquivos(exe)
     if not args.rapido:
         teste_queda_e_reconexao(exe)
     teste_encerra_limpo(exe)

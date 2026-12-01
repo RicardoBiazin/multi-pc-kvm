@@ -6,7 +6,7 @@ de configuração, o supervisor do início automático e o papel de servidor
 continuam em Python. Um agente Rust conversa com um servidor Python sem que ele
 perceba a diferença.
 
-**Estado: v0.3.0, papel CLIENTE (receber e injetar). Ainda não substitui nada**
+**Estado: v0.4.0, papel CLIENTE (receber e injetar). Ainda não substitui nada**
 — o `MultiPC-KVM.exe` não o usa. Nada aqui altera o programa que vai nos Releases.
 
 ## Por que
@@ -15,7 +15,7 @@ Medido em 01/12/2026, nesta máquina (Windows 11):
 
 | | agente Python (PyInstaller `--onefile`) | kvm-agente (Rust, release) |
 |---|---|---|
-| tamanho do executável | 26,2 MB | **0,85 MB** (885 760 B; 0,58 MB na 0.1.0, antes do farol e da imagem) |
+| tamanho do executável | 26,2 MB | **0,91 MB** (955 392 B; 0,58 MB na 0.1.0, antes do farol, da imagem e dos arquivos) |
 | do lançamento até conectado e com handshake feito | ~10 s medidos ao desbloquear a tela | **38 ms** |
 | memória (working set), conectado | — | 7,4 MB |
 | precisa de Python, venv, `_MEI` extraído em `%TEMP%` | sim (e já foi apagado por baixo) | não |
@@ -36,13 +36,25 @@ watchdog de servidor mudo (10 s), reconexão a cada 3 s, **descoberta do
 servidor** pelo farol UDP (se o IP do layout não responde mas o servidor se
 anuncia em outro, vai nele; `descoberta.rs`, só escuta) e **MACs das placas no
 hello** para o Wake-on-LAN do servidor (`redes.rs`), e **área de transferência
-de texto e imagem** nos dois sentidos (`prancheta.rs`, `imagem.rs`): polling da
-sequência a cada 0,3 s, sem eco, opção `compartilhar_clipboard`, PNG ≤ 8 MB, e
-o DIB que grava é **byte a byte o do Pillow** (testado).
+de texto, imagem e arquivos** nos dois sentidos (`prancheta.rs`, `imagem.rs`,
+`arquivos.rs`): polling da sequência a cada 0,3 s, sem eco, opção
+`compartilhar_clipboard`, PNG ≤ 8 MB, e o DIB que grava é **byte a byte o do
+Pillow** (testado). Arquivos: blocos de 2 MiB, até 500 MB, pasta recusada, o que
+acabou de chegar não volta, recebidos em `%APPDATA%\MultiPC-KVM\recebidos` de
+quem está logado (como SYSTEM, pelo `WTSQueryUserToken`: **ainda não testado como SYSTEM**). O remetente e o `Recepcao` do Python são o
+gabarito dos testes.
+
+**Endurece em relação ao Python** (nome e id vêm da rede): o id também passa por
+`nome_seguro` (no Python vira nome de pasta sem filtro: um id com `..` + barra
+invertida escapa de `recebidos`); `:` (fluxo alternativo NTFS), nomes de
+dispositivo (`NUL`, `COM1`…) e ponto/espaço final são neutralizados; nomes
+repetidos viram `a (2).txt`; a recepção para se chegar mais byte que o anunciado.
+Corrige também um furo: o Python **nunca cria arquivo vazio** recebido (sem bloco,
+falha em "faltou chegar").
 
 **Ainda NÃO faz** (cai em "ignorado", sem derrubar a conexão):
-arquivos pela área de transferência (`arq`: pasta de recebidos, CF_HDROP),
-leitura de clipboard publicado por OLE (`DataObject`) e a leitura como SYSTEM pelo
+leitura de clipboard publicado por OLE (`DataObject`) — por isso arquivo copiado
+no Explorer (que publica por OLE) ainda não é lido — e a leitura como SYSTEM pelo
 usuário logado, áudio, comando bidirecional (os hooks do
 teclado/mouse *deste* PC), energia (desligar/hibernar: destrutivo, só entra com
 teste próprio), cursor virtual,
@@ -56,7 +68,7 @@ usuário com `scoop install mingw rustup` e `rustup default stable-x86_64-pc-win
 
 ```
 cd rust
-cargo test                    # 43 testes unitários (geometria, alvo, política, protocolo, injetor, redes, descoberta, imagem, prancheta)
+cargo test                    # 51 testes unitários (geometria, alvo, política, protocolo, injetor, redes, descoberta, imagem, prancheta, arquivos)
 cargo test -- --ignored       # injeta no cursor REAL e o devolve (precisa de sessão interativa)
 $env:KVM_TESTE_CLIPBOARD_REAL=1; cargo test -- --ignored clipboard_real   # SOBRESCREVE o clipboard (devolve texto/imagem)
 cargo build --release         # rust\target\release\kvm-agente.exe
@@ -81,6 +93,7 @@ kvm-agente.exe --config C:\x.json    outro config
 kvm-agente.exe --log C:\x.log        onde escrever o log
 kvm-agente.exe --sem-descoberta     não escuta o farol UDP (porta 24811)
 kvm-agente.exe --porta-farol N       outra porta do farol (testes; a real é 24811)
+kvm-agente.exe --pasta-recebidos PASTA   onde gravar os arquivos recebidos (testes)
 kvm-agente.exe --simular --prancheta-simulada PASTA   clipboard de mentira comandado por arquivos (testes)
 kvm-agente.exe --simular             não injeta nada: só registra o que injetaria
 kvm-agente.exe --simular --telas "0,0,1920,1080;1920,0,1280,720"   monitores de mentira (testes)
