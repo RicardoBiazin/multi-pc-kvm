@@ -5,6 +5,7 @@
 //!     kvm-agente.exe --simular            nao injeta nada: so' registra no log
 //!     kvm-agente.exe --simular --telas "0,0,1920,1080;1920,0,1280,720"
 //!                                         monitores de mentira (so' com --simular; testes)
+//!     kvm-agente.exe --sem-descoberta     nao escuta o farol UDP (nao acha servidor que mudou de IP)
 //!     kvm-agente.exe --log C:\x.log       onde escrever o log
 //!     kvm-agente.exe -v                   log detalhado
 //!
@@ -13,10 +14,12 @@
 mod alvo;
 mod cliente;
 mod config;
+mod descoberta;
 mod geometria;
 mod injetor;
 mod politica;
 mod protocolo;
+mod redes;
 mod registro;
 mod tela;
 
@@ -40,6 +43,9 @@ struct Argumentos {
     config: Option<PathBuf>,
     log: Option<PathBuf>,
     simular: bool,
+    /// Porta do farol (so' testes: a real e' a 24811, usada pelo KVM em producao).
+    porta_farol: u16,
+    sem_descoberta: bool,
     telas: Option<Vec<(i32, i32, i32, i32)>>,
     verboso: bool,
     versao: bool,
@@ -60,13 +66,17 @@ fn ler_telas(texto: &str) -> Result<Vec<(i32, i32, i32, i32)>, String> {
 }
 
 fn ler_argumentos() -> Result<Argumentos, String> {
-    let mut a = Argumentos { config: None, log: None, simular: false, telas: None, verboso: false, versao: false };
+    let mut a = Argumentos { config: None, log: None, simular: false, porta_farol: descoberta::PORTA, sem_descoberta: false, telas: None, verboso: false, versao: false };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--config" => a.config = Some(it.next().ok_or("--config pede um caminho")?.into()),
             "--log" => a.log = Some(it.next().ok_or("--log pede um caminho")?.into()),
             "--simular" => a.simular = true,
+            "--porta-farol" => {
+                a.porta_farol = it.next().and_then(|p| p.parse().ok()).ok_or("--porta-farol pede um numero de porta")?
+            }
+            "--sem-descoberta" => a.sem_descoberta = true,
             "--telas" => a.telas = Some(ler_telas(&it.next().ok_or("--telas pede a lista")?)?),
             "-v" | "--verboso" => a.verboso = true,
             "--versao" => a.versao = true,
@@ -156,7 +166,8 @@ fn main() -> ExitCode {
     } else {
         Box::new(injetor::InjetorWin32::new())
     };
-    let mut c = cliente::Cliente::new(cfg, injetor, geometria, retangulos, parar, args.simular);
+    let descoberta = if args.sem_descoberta { None } else { descoberta::Descoberta::iniciar(args.porta_farol) };
+    let mut c = cliente::Cliente::new(cfg, injetor, geometria, retangulos, parar, args.simular, descoberta);
     c.executar();
     info!("app", "encerrado");
     ExitCode::SUCCESS

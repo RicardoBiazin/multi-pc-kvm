@@ -16,6 +16,8 @@ Cobre:
     cursor e a mesma saida de borda no `alvo.Alvo` do Python e no agente (com e
     sem "buracos" entre monitores);
   * regras da troca (troca desligada, canto) e a espera pelo servidor;
+  * descoberta: servidor que mudou de IP e' achado pelo anuncio UDP (e anuncio falso nao vale);
+  * MACs do hello iguais aos do `redes.py`;
   * queda e reconexao; servidor mudo (watchdog de 10 s); recusa do servidor.
 """
 
@@ -34,7 +36,9 @@ import tempfile
 import time
 
 import alvo as alv
+import descoberta
 import protocolo
+import redes
 
 RAIZ = pathlib.Path(__file__).resolve().parent
 EXE_PADRAO = RAIZ / "rust" / "target" / "debug" / "kvm-agente.exe"
@@ -56,7 +60,7 @@ class Agente:
     """O processo do agente + o servidor de mentira que ele enxerga."""
 
     def __init__(self, exe: pathlib.Path, chave: str = CHAVE, chave_do_servidor: str | None = None,
-                 telas: str | None = None, opcoes: dict | None = None):
+                 telas: str | None = None, opcoes: dict | None = None, ip_do_servidor: str = "127.0.0.1"):
         self.exe = exe
         self.chave_do_servidor = chave if chave_do_servidor is None else chave_do_servidor
         self.pasta = pathlib.Path(tempfile.mkdtemp(prefix="agente-rust-"))
@@ -65,14 +69,19 @@ class Agente:
         self.ouvinte.listen(4)
         self.porta = self.ouvinte.getsockname()[1]
         cfg = {"este_pc": "esq", "porta": self.porta, "chave": chave,
-               "pcs": [{"nome": "dir", "ip": "127.0.0.1", "coluna": 2, "linha": 1, "servidor": True},
+               "pcs": [{"nome": "dir", "ip": ip_do_servidor, "coluna": 2, "linha": 1, "servidor": True},
                        {"nome": "esq", "ip": "127.0.0.2", "coluna": 1, "linha": 1}]}
         if opcoes:
             cfg["opcoes"] = opcoes
         self.config = self.pasta / "config.json"
         self.config.write_text(json.dumps(cfg), encoding="utf-8")
         self.log = self.pasta / "agente.log"
-        comando = [str(exe), "--simular", "--config", str(self.config), "--log", str(self.log)]
+        # Porta do farol propria: nunca a 24811 do KVM que esteja no ar nesta maquina.
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as u:
+            u.bind(("127.0.0.1", 0))
+            self.porta_farol = u.getsockname()[1]
+        comando = [str(exe), "--simular", "--config", str(self.config), "--log", str(self.log),
+                   "--porta-farol", str(self.porta_farol)]
         if telas:
             comando += ["--telas", telas]
         self.proc = subprocess.Popen(comando, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -165,7 +174,10 @@ def teste_handshake_e_hello(exe) -> None:
         checar("hello: tela e' o desktop virtual", o.get("tela") == [3200, 1080], str(o.get("tela")))
         checar("hello: monitores como no Python", o.get("monitores") == [[0, 0, 1920, 1080], [1920, 0, 1280, 720]],
                str(o.get("monitores")))
-        checar("hello: tem host e macs", "host" in o and o.get("macs") == [], str(o))
+        checar("hello: tem host", "host" in o, str(o))
+        checar("hello: MACs iguais aos que o redes.py do Python acha",
+               sorted(o.get("macs") or []) == sorted(redes.macs_das_placas()),
+               f"rust={o.get('macs')} python={redes.macs_das_placas()}")
         a.enviar({"t": "ping", "ts": 123.456})
         r = a.receber(2)
         checar("ping vira pong com o mesmo ts", r == {"t": "pong", "ts": 123.456}, str(r))
@@ -361,6 +373,38 @@ def espera_mover(a: Agente, x: float, y: float, diverg: list, rotulo: str) -> bo
     return False
 
 
+def anuncio(nome: str, papel: str, chave: str, id_: str = "teste") -> bytes:
+    return json.dumps({"app": descoberta.MARCA, "id": id_, "nome": nome, "papel": papel,
+                       "chave": descoberta.impressao_da_chave(chave), "porta": 0,
+                       "ip": "9.9.9.9", "ips": [], "versao": "teste"}).encode("utf-8")
+
+
+def teste_descoberta(exe) -> None:
+    print("descoberta do servidor pelo farol")
+    # O layout manda para 127.0.0.9, onde ninguem escuta (recusa na hora). O servidor
+    # de mentira esta' em 127.0.0.1 e se anuncia por UDP como o Farol do Python faria.
+    a = Agente(exe, ip_do_servidor="127.0.0.9")
+    try:
+        checar("sem anuncio nenhum: nao conecta", not a.aceitar(4))
+        env = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        env.bind(("127.0.0.1", 0))
+        alvo_udp = ("127.0.0.1", a.porta_farol)
+
+        # anuncios que NAO devem valer: chave outra, papel cliente, marca errada, lixo
+        env.sendto(anuncio("dir", "servidor", "outra-chave", "a"), alvo_udp)
+        env.sendto(anuncio("dir", "cliente", CHAVE, "b"), alvo_udp)
+        env.sendto(b'{"app": "outra", "id": "c", "nome": "dir", "papel": "servidor"}', alvo_udp)
+        env.sendto(b"lixo", alvo_udp)
+        checar("anuncio de outra chave, de cliente, de outro app e lixo nao valem", not a.aceitar(4))
+
+        env.sendto(anuncio("dir", "servidor", CHAVE, "d"), alvo_udp)
+        checar("anuncio valido: o agente conecta no IP de onde veio o pacote", a.aceitar(8), a.texto_do_log()[-400:])
+        checar("o log conta que usou o IP anunciado", "esta' se anunciando em 127.0.0.1" in a.texto_do_log())
+        env.close()
+    finally:
+        a.encerrar()
+
+
 def teste_queda_e_reconexao(exe) -> None:
     print("queda, reconexao, servidor mudo e recusa")
     a = Agente(exe)
@@ -423,6 +467,7 @@ def main() -> int:
     teste_config_e_eventos(exe)
     teste_regras_e_espera(exe)
     teste_diferencial(exe, args.rodadas, args.semente)
+    teste_descoberta(exe)
     if not args.rapido:
         teste_queda_e_reconexao(exe)
     teste_encerra_limpo(exe)

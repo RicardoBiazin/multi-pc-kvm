@@ -9,8 +9,7 @@
 //! O que ainda nao faz (cai em "ignorado" no log, sem derrubar a conexao):
 //! area de transferencia (`clip`, `arq`), audio, comando bidirecional (hooks do
 //! teclado e do mouse locais), energia (`energia`: desligar/hibernar sao
-//! destrutivos, so' entram com teste proprio), cursor virtual, descoberta de IP
-//! por farol e gravar o layout recebido em disco (quem escreve o config e' a
+//! destrutivos, so' entram com teste proprio), cursor virtual e gravar o layout recebido em disco (quem escreve o config e' a
 //! janela em Python).
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,10 +21,12 @@ use serde_json::{json, Value};
 
 use crate::alvo::Alvo;
 use crate::config::{Config, Pc};
+use crate::descoberta::Descoberta;
 use crate::geometria::Monitor;
 use crate::injetor::Injetor;
 use crate::politica::Politica;
 use crate::protocolo::{self, Conexao, Erro};
+use crate::redes;
 use crate::tela;
 use crate::{aviso, depurar, erro, info};
 
@@ -69,6 +70,8 @@ pub struct Cliente {
     parar: Arc<AtomicBool>,
     acordado: tela::ManterAcordado,
     simular: bool,
+    /// Escuta do farol: acha o servidor que mudou de IP. `None` = sem descoberta.
+    descoberta: Option<Descoberta>,
     avisos: std::collections::HashMap<String, Instant>,
     pub ultimo_erro: String,
 }
@@ -81,6 +84,7 @@ impl Cliente {
         monitores: Vec<Monitor>,
         parar: Arc<AtomicBool>,
         simular: bool,
+        descoberta: Option<Descoberta>,
     ) -> Self {
         let politica = Politica::de_json(Some(&cfg.opcoes));
         let (x0, y0, largura, altura) = geometria;
@@ -97,6 +101,7 @@ impl Cliente {
             parar,
             acordado: tela::ManterAcordado::default(),
             simular,
+            descoberta,
             avisos: Default::default(),
             ultimo_erro: String::new(),
         }
@@ -144,8 +149,9 @@ impl Cliente {
             "host": host,
             "tela": [largura, altura],
             "monitores": monitores,
-            // Os MACs (para o Wake-on-LAN do servidor) entram com a descoberta de placas.
-            "macs": [],
+            // O servidor guarda os MACs para o Wake-on-LAN: com o cliente desligado
+            // ja' e' tarde para perguntar.
+            "macs": redes::macs_das_placas(),
         })
     }
 
@@ -156,8 +162,25 @@ impl Cliente {
                 erro!("cliente", "nenhum PC marcado como servidor no layout");
                 return;
             };
-            let destino = (servidor.ip.clone(), self.cfg.porta);
-            let conectado = protocolo::conectar(&destino.0, destino.1, &self.cfg.chave, &self.apresentacao());
+            let mut destino = (servidor.ip.clone(), self.cfg.porta);
+            let apresentacao = self.apresentacao();
+            let mut conectado = protocolo::conectar(&destino.0, destino.1, &self.cfg.chave, &apresentacao);
+            if conectado.is_err() {
+                // O IP do layout nao respondeu. Se o servidor esta' se anunciando
+                // na rede com OUTRO IP (DHCP, roteador novo), vai nele -- antes,
+                // era preciso corrigir o IP a' mao nos dois PCs.
+                let novo = self.descoberta.as_ref().and_then(|d| d.ip_do_servidor(&servidor.nome, &self.cfg.chave));
+                if let Some(novo) = novo.filter(|n| *n != servidor.ip) {
+                    info!(
+                        "cliente",
+                        "'{}' nao respondeu em {}, mas esta' se anunciando em {novo} -- tentando por la'",
+                        servidor.nome,
+                        servidor.ip
+                    );
+                    destino.0 = novo;
+                    conectado = protocolo::conectar(&destino.0, destino.1, &self.cfg.chave, &apresentacao);
+                }
+            }
             let conn = match conectado {
                 Ok((conn, _ola)) => Arc::new(conn),
                 Err(e) => {

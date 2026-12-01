@@ -6,7 +6,7 @@ de configuração, o supervisor do início automático e o papel de servidor
 continuam em Python. Um agente Rust conversa com um servidor Python sem que ele
 perceba a diferença.
 
-**Estado: v0.1.0, papel CLIENTE (receber e injetar). Ainda não substitui nada**
+**Estado: v0.2.0, papel CLIENTE (receber e injetar). Ainda não substitui nada**
 — o `MultiPC-KVM.exe` não o usa. Nada aqui altera o programa que vai nos Releases.
 
 ## Por que
@@ -15,7 +15,7 @@ Medido em 01/12/2026, nesta máquina (Windows 11):
 
 | | agente Python (PyInstaller `--onefile`) | kvm-agente (Rust, release) |
 |---|---|---|
-| tamanho do executável | 26,2 MB | **0,19 MB** |
+| tamanho do executável | 26,2 MB | **0,63 MB** (663 KB; era 0,58 MB antes do farol) |
 | do lançamento até conectado e com handshake feito | ~10 s medidos ao desbloquear a tela | **38 ms** |
 | memória (working set), conectado | — | 7,4 MB |
 | precisa de Python, venv, `_MEI` extraído em `%TEMP%` | sim (e já foi apagado por baixo) | não |
@@ -32,13 +32,16 @@ Faz, igual ao `cliente.py`: handshake HMAC + Fernet (`protocolo.rs`), ping/pong,
 saída por aresta (`sair`), regras da troca (troca desligada, canto, tela cheia),
 espera pela decisão do servidor com teto de 5 s, botões, roda, teclas (Shift
 direito sem prefixo, numpad por virtual-key), `bloquear`, "manter acordado",
-watchdog de servidor mudo (10 s), reconexão a cada 3 s.
+watchdog de servidor mudo (10 s), reconexão a cada 3 s, **descoberta do
+servidor** pelo farol UDP (se o IP do layout não responde mas o servidor se
+anuncia em outro, vai nele; `descoberta.rs`, só escuta) e **MACs das placas no
+hello** para o Wake-on-LAN do servidor (`redes.rs`).
 
 **Ainda NÃO faz** (cai em "ignorado", sem derrubar a conexão):
 área de transferência (`clip`, `arq`), áudio, comando bidirecional (os hooks do
 teclado/mouse *deste* PC), energia (desligar/hibernar: destrutivo, só entra com
-teste próprio), cursor virtual, descoberta do IP do servidor pelo farol UDP,
-gravar o layout recebido no `config.json` (só em memória), MACs no hello (Wake-on-LAN),
+teste próprio), cursor virtual,
+gravar o layout recebido no `config.json` (só em memória),
 papel de servidor, e ser lançado pelo supervisor no desktop certo (Winlogon).
 
 ## Compilar e testar
@@ -48,7 +51,7 @@ usuário com `scoop install mingw rustup` e `rustup default stable-x86_64-pc-win
 
 ```
 cd rust
-cargo test                    # 22 testes unitários (geometria, alvo, política, protocolo, injetor)
+cargo test                    # 32 testes unitários (geometria, alvo, política, protocolo, injetor, redes, descoberta)
 cargo test -- --ignored       # injeta no cursor REAL e o devolve (precisa de sessão interativa)
 cargo build --release         # rust\target\release\kvm-agente.exe
 
@@ -70,6 +73,8 @@ do Python e no agente.
 kvm-agente.exe                       lê o config.json do programa em Python e conecta
 kvm-agente.exe --config C:\x.json    outro config
 kvm-agente.exe --log C:\x.log        onde escrever o log
+kvm-agente.exe --sem-descoberta     não escuta o farol UDP (porta 24811)
+kvm-agente.exe --porta-farol N       outra porta do farol (testes; a real é 24811)
 kvm-agente.exe --simular             não injeta nada: só registra o que injetaria
 kvm-agente.exe --simular --telas "0,0,1920,1080;1920,0,1280,720"   monitores de mentira (testes)
 kvm-agente.exe -v | --versao
