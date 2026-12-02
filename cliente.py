@@ -395,6 +395,8 @@ class Cliente:
                 log.warning("o servidor ficou %.0f s sem dar sinal; fechando a "
                             "conexao para reconectar", mudo)
                 self.ultimo_erro = f"servidor sem sinal ha' {mudo:.0f} s"
+                import travamento
+                travamento.registrar_pilhas(f"servidor sem sinal ha' {mudo:.0f} s")
                 self._fotografar_a_rede(f"servidor sem sinal ha' {mudo:.0f} s")
                 conn.fechar("servidor sem sinal")
                 return

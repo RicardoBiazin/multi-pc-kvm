@@ -254,6 +254,8 @@ def main() -> int:
         # isso que matou o agente na v2.7.0 e, duas vezes seguidas, ao acordar o
         # PC em 28/11/2026 -- eu havia culpado o reaproveitamento da extracao.
         precarregar_modulos()
+        import travamento
+        travamento.ativar()  # pilhas de todas as threads se o agente parar de vez
         threading.Thread(target=diagnostico_de_partida, args=(cfg, log),
                          name="diagnostico", daemon=True).start()
     else:

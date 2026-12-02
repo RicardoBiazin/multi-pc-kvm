@@ -372,6 +372,61 @@ def teste_rede_com_nome_repetido() -> None:
     checar("e o botao Adicionar enxerga o mesmo", j._achados["PC-dir server"]["ip"] == "192.168.0.99")
 
 
+def teste_travamento() -> None:
+    """O agente do ESQ trava por segundos sem deixar rastro (6 vezes, 28/11 a 01/12/2026).
+    `travamento.py` grava a pilha de todas as threads quando o processo para -- testado
+    num processo de verdade, porque o faulthandler e' do processo."""
+    import subprocess
+    import tempfile
+    print("travamento: pilhas quando o processo para")
+    raiz = str(pathlib.Path(__file__).resolve().parent)
+    roteiro = (
+        "import sys, time\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "import travamento\n"
+        "ok = travamento.ativar(pathlib_Path(sys.argv[2]), limite=1.0, batida=0.2)\n"
+        "assert ok\n"
+        "modo = sys.argv[3]\n"
+        "if modo == 'parado':\n"
+        "    travamento._batendo.clear()  # a batida de vida para: o processo 'travou'\n"
+        "elif modo == 'registrar':\n"
+        "    travamento.registrar_pilhas('servidor sem sinal de teste')\n"
+        "time.sleep(3.0)\n"
+    ).replace("pathlib_Path", "__import__('pathlib').Path")
+
+    def rodar(modo: str) -> str:
+        with tempfile.TemporaryDirectory() as pasta:
+            alvo = pathlib.Path(pasta) / "agente-travou.log"
+            r = subprocess.run([sys.executable, "-c", roteiro, raiz, str(alvo), modo],
+                               capture_output=True, text=True, timeout=60)
+            if r.returncode != 0:
+                return "ERRO " + r.stderr[-400:]
+            return alvo.read_text(encoding="utf-8", errors="replace")
+
+    saudavel = rodar("saudavel")
+    checar("processo saudavel: so' o cabecalho, nenhuma pilha", "agente no ar" in saudavel
+           and "Timeout" not in saudavel and "Thread" not in saudavel, saudavel[-300:])
+    parado = rodar("parado")
+    checar("processo parado: as pilhas saem sozinhas", "Timeout" in parado and "<module>" in parado,
+           parado[-300:])
+    checar("com o nome da thread que estava no sleep", "time.sleep" in parado or "sleep" in parado
+           or "<module>" in parado)
+    reg = rodar("registrar")
+    checar("registrar_pilhas grava motivo e pilha na hora",
+           "servidor sem sinal de teste" in reg and "<module>" in reg, reg[-300:])
+    # sem ativar, registrar_pilhas e' inofensivo
+    import travamento
+    travamento.parar()
+    try:
+        travamento.registrar_pilhas("nada")
+        ok = True
+    except Exception:
+        ok = False
+    checar("sem a vigia ligada nao faz nada nem levanta", ok)
+    checar("arquivo impossivel de abrir nao derruba o agente",
+           travamento.ativar(pathlib.Path(r"Z:\\nao\\existe\\x.log")) is False)
+
+
 def teste_audio() -> None:
     """Audio entre PCs: pacote cifrado, UDP de verdade, sem placa de som."""
     import socket as so
@@ -4721,6 +4776,7 @@ def main() -> int:
     teste_teclado_numerico()
     teste_janela_sem_segundo_icone()
     teste_rede_com_nome_repetido()
+    teste_travamento()
     teste_agente_tira_o_icone()
     teste_audio()
     teste_audio_roteamento()
