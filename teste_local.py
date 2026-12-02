@@ -1867,6 +1867,8 @@ def teste_agente_rust_no_supervisor() -> None:
     import sessao_win
 
     print("supervisor e o agente em Rust (opcional, so' fora do Default)")
+    # escolher_agente pede o firewall do Rust: aqui NUNCA o netsh de verdade.
+    servico._firewall_do_rust_feito.add("C:" + chr(92) + "x" + chr(92) + "kvm-agente.exe")  # cache cheio
     rust = pathlib.Path(r"C:\x\kvm-agente.exe")
     cliente = {"este_pc": "esq", "agente_rust": True, "pcs": [
         {"nome": "dir", "servidor": True}, {"nome": "esq"}]}
@@ -4286,6 +4288,75 @@ def teste_arquivo_so_do_usuario_e_a_retentativa() -> None:
     checar("envio feito: o mesmo arquivo copiado de novo nao e' reenviado", chamadas(True) == 1)
 
 
+def teste_firewall_do_agente_rust() -> None:
+    """Regressao (02/12/2026): depois da queda de energia o servidor voltou em outro IP
+    (192.168.0.2, o layout dizia .25) e o PC da esquerda, com o agente em Rust na tela
+    de senha, ficou fora do ar. As regras do Firewall sao presas a UM executavel: a do
+    MultiPC-KVM.exe nao vale para o kvm-agente.exe, que nunca ouvia o farol UDP e so'
+    sabia o IP do layout. O supervisor (SYSTEM) agora libera a entrada do Rust."""
+    import diagnostico
+    import servico
+
+    print("firewall do agente em Rust")
+    exe = r"C:\Dev\kvm-agente.exe"
+    feitos: list = []
+    respostas: dict = {}
+    real = diagnostico._netsh
+
+    def falso(*args):
+        feitos.append(args)
+        return respostas.get(args[0], (0, ""))
+
+    diagnostico._netsh = falso
+    try:
+        respostas["show"] = (1, "Nenhuma regra corresponde")
+        ok, texto = diagnostico.liberar_agente_rust(exe, 24811)
+        adicoes = [a for a in feitos if a[0] == "add"]
+        checar("sem a regra: cria", ok and len(adicoes) == 1, str(feitos))
+        add = " ".join(adicoes[0]) if adicoes else ""
+        checar("entrada, UDP, porta do farol, preso ao executavel, todos os perfis",
+               "dir=in" in add and "protocol=UDP" in add and "localport=24811" in add
+               and f"program={exe}" in add and "profile=any" in add, add)
+        checar("e nao toca nas regras do MultiPC-KVM.exe",
+               all(diagnostico.REGRA_TCP not in " ".join(a) and diagnostico.REGRA_UDP not in " ".join(a)
+                   for a in feitos))
+
+        feitos.clear()
+        respostas["show"] = (0, "Programa: " + exe)
+        ok, texto = diagnostico.liberar_agente_rust(exe, 24811)
+        checar("regra ja' certa: nao mexe", ok and not [a for a in feitos if a[0] != "show"], str(feitos))
+
+        feitos.clear()
+        respostas["show"] = (0, r"Programa: C:\Antigo\kvm-agente.exe")  # apontando para outro caminho
+        diagnostico.liberar_agente_rust(exe, 24811)
+        checar("regra apontando para outro caminho: refaz", any(a[0] == "add" for a in feitos), str(feitos))
+
+        feitos.clear()
+        respostas["show"] = (1, "")
+        respostas["add"] = (1, "Acesso negado")
+        ok, texto = diagnostico.liberar_agente_rust(exe, 24811)
+        checar("netsh falhou: diz que nao liberou", not ok and "Acesso negado" in texto, texto)
+    finally:
+        diagnostico._netsh = real
+
+    # O supervisor pede uma vez por executavel e sem bloquear o nascimento do agente.
+    pedidos: list = []
+    salvo = diagnostico.liberar_agente_rust
+    diagnostico.liberar_agente_rust = lambda e, porta: pedidos.append((e, porta)) or (True, "ok")
+    servico._firewall_do_rust_feito.clear()
+    try:
+        t0 = time.monotonic()
+        servico._liberar_firewall_do_rust(exe)
+        servico._liberar_firewall_do_rust(exe)
+        antes = time.monotonic() - t0
+        time.sleep(0.5)
+        checar("uma vez so' por executavel", pedidos == [(exe, 24811)], str(pedidos))
+        checar("em segundo plano (nao atrasa o agente)", antes < 0.3, f"{antes:.2f}s")
+    finally:
+        diagnostico.liberar_agente_rust = salvo
+        servico._firewall_do_rust_feito.clear()
+
+
 def teste_sair_da_bandeja_para_de_verdade() -> None:
     """O "Sair" do icone tem de parar o inicio automatico -- ou dizer por que.
 
@@ -4933,6 +5004,7 @@ def main() -> int:
     teste_uma_janela_por_vez()
     teste_arquivo_do_explorer_lido_pelo_usuario()
     teste_arquivo_so_do_usuario_e_a_retentativa()
+    teste_firewall_do_agente_rust()
     teste_sair_da_bandeja_para_de_verdade()
     teste_supervisor_morre_com_o_pai()
     teste_desligar_hibernar_acordar()

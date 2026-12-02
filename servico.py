@@ -176,6 +176,34 @@ def linha_do_agente_rust(rust: pathlib.Path, desktop: str,
                        f'--log "{log_do_agente}"')
 
 
+_firewall_do_rust_feito: set[str] = set()
+
+
+def _liberar_firewall_do_rust(exe: str) -> None:
+    """Garante a regra de entrada do `kvm-agente.exe`, uma vez por processo.
+
+    Em segundo plano: o `netsh` leva de centenas de ms a segundos, e o agente da tela
+    de bloqueio nao espera por ele para nascer. A regra vale para os pacotes que
+    chegarem depois, e a busca do servidor so' importa quando a conexao falha.
+    """
+    if exe in _firewall_do_rust_feito:
+        return
+    _firewall_do_rust_feito.add(exe)
+
+    def trabalho() -> None:
+        try:
+            import descoberta
+            import diagnostico
+            ok, texto = diagnostico.liberar_agente_rust(exe, descoberta.PORTA)
+            (log.info if ok else log.warning)(
+                "firewall do agente em Rust (busca na rede): %s", texto)
+        except Exception:
+            log.warning("nao consegui liberar o firewall do agente em Rust",
+                        exc_info=True)
+
+    threading.Thread(target=trabalho, name="firewall-rust", daemon=True).start()
+
+
 def escolher_agente(desktop: str, permitir_rust: bool = True,
                     cfg: dict | None = None) -> tuple[str, str, bool]:
     """(executavel, linha de comando, e_rust) do agente a lancar neste desktop.
@@ -189,6 +217,7 @@ def escolher_agente(desktop: str, permitir_rust: bool = True,
             rust = agente_rust_ao_lado()
             if quer_agente_rust(cfg, desktop, rust):
                 executavel, comando = linha_do_agente_rust(rust, desktop, cfg)
+                _liberar_firewall_do_rust(str(rust))
                 return executavel, comando, True
     except Exception:
         log.warning("nao consegui decidir pelo agente em Rust; usando o de "

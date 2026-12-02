@@ -214,6 +214,39 @@ def regras_existem() -> bool:
     return exe in saida.lower()
 
 
+REGRA_AGENTE_RUST = f"{conf.APP} (agente Rust, busca na rede UDP)"
+
+
+def agente_rust_liberado(exe: str) -> bool:
+    """A regra de entrada do agente em Rust existe E aponta para este executavel?"""
+    codigo, saida = _netsh("show", "rule", f"name={REGRA_AGENTE_RUST}", "verbose")
+    return codigo == 0 and exe.lower() in saida.lower()
+
+
+def liberar_agente_rust(exe: str, porta_udp: int) -> tuple[bool, str]:
+    """Libera a entrada UDP da busca na rede para o `kvm-agente.exe`.
+
+    As regras do Firewall sao presas a UM executavel (ver `liberar`): a do
+    MultiPC-KVM.exe NAO vale para o agente em Rust. Sem esta, o Rust conecta pelo
+    IP do layout (saida e' livre) mas nunca ouve o farol -- e quando o servidor
+    muda de IP, o que o agente em Python resolve sozinho, o Rust fica horas
+    dizendo "connection timed out". Foi assim que o PC da esquerda ficou fora do ar
+    depois da queda de energia de 02/12/2026: o servidor voltou em 192.168.0.2, o
+    layout dizia 192.168.0.25 e a tela de senha estava com o agente em Rust.
+
+    Quem chama e' o supervisor (SYSTEM): nao precisa de UAC.
+    """
+    if agente_rust_liberado(exe):
+        return True, "ja' liberado"
+    _netsh("delete", "rule", f"name={REGRA_AGENTE_RUST}")
+    codigo, saida = _netsh("add", "rule", f"name={REGRA_AGENTE_RUST}", "dir=in",
+                           "action=allow", "protocol=UDP", f"localport={porta_udp}",
+                           f"program={exe}", "profile=any", "enable=yes")
+    if codigo != 0:
+        return False, saida.strip()
+    return True, "liberado"
+
+
 def liberar(porta_tcp: int, porta_udp: int) -> tuple[bool, str]:
     """Cria as regras de entrada. Precisa de Administrador -- o .exe ja' roda assim.
 
