@@ -4179,6 +4179,113 @@ def teste_arquivo_do_explorer_lido_pelo_usuario() -> None:
         sinc._ler_com_paciencia = salvo_ler
 
 
+def teste_arquivo_so_do_usuario_e_a_retentativa() -> None:
+    """Regressao (02/12/2026): copiar um .xlsx do Google Drive (G:) no PC da direita
+    "nao fazia nada". Duas falhas juntas:
+
+    1. o agente SYSTEM nao le' o que e' so' do usuario: "nao consegui ler ...: Acesso
+       negado". Agora um PowerShell com o token do usuario copia para uma pasta
+       temporaria que o SYSTEM le', e de la' vai;
+    2. a recusa deixava a impressao da copia gravada: copiar o MESMO arquivo de novo
+       (o que a pessoa faz quando nada acontece) batia nela e era ignorado em
+       silencio. Tres tentativas seguidas, nenhuma linha no log."""
+    import subprocess
+    import tempfile
+
+    import arquivos
+    import sessao_win as sw
+
+    print("arquivo so' do usuario: copiado por ele; recusa nao trava a retentativa")
+    with tempfile.TemporaryDirectory() as tmp:
+        raiz = pathlib.Path(tmp)
+        um, dois = raiz / "pasta um", raiz / "pasta dois"
+        um.mkdir()
+        dois.mkdir()
+        nome = "Layout O'Brien Fundações.xlsx"  # aspas simples e acento: o escape importa
+        (um / nome).write_bytes(b"um" * 100)
+        (dois / nome).write_bytes(b"dois")  # mesmo nome, outra pasta
+
+        def copiar(caminhos, teto=10 ** 6):
+            marca = time.time_ns()
+            destino, rel = str(raiz / f"dest{marca}"), str(raiz / f"rel{marca}.txt")
+            subprocess.run(sw.comando_copiar_arquivos(caminhos, destino, rel, teto),
+                           capture_output=True, timeout=60, creationflags=0x08000000)
+            return sw.ler_relatorio_de_copia(rel, destino), destino
+
+        (copias, motivo), destino = copiar([str(um / nome), str(dois / nome)])
+        checar("o comando EXATO copia os dois arquivos", motivo == "" and len(copias) == 2,
+               f"{motivo} {copias}")
+        checar("mesmo nome em pastas diferentes nao se sobrescreve",
+               len(set(copias)) == 2 and all(pathlib.Path(c).exists() for c in copias))
+        checar("o conteudo chega inteiro",
+               [pathlib.Path(c).read_bytes() for c in copias] == [b"um" * 100, b"dois"])
+        checar("tudo dentro da pasta temporaria", all(destino in c for c in copias))
+        (copias, motivo), _ = copiar([str(um)])
+        checar("pasta: recusa com o motivo de sempre", not copias and "e' uma pasta" in motivo, motivo)
+        (copias, motivo), _ = copiar([str(um / nome)], teto=10)
+        checar("acima do teto: recusa", not copias and "acima do teto" in motivo, motivo)
+        (copias, motivo), _ = copiar([str(raiz / "nao existe.txt")])
+        checar("arquivo que sumiu: recusa com o erro", not copias and motivo != "", motivo)
+
+        # A fiacao do envio.
+        enviadas: list = []
+        sinc = cw.Sincronizador(lambda m: enviadas.append(m), threading.Event())
+        salvos = (cw._CONTA_SYSTEM, arquivos.legiveis_aqui, sw.copiar_arquivos_pelo_usuario)
+        try:
+            cw._CONTA_SYSTEM = True
+            arquivos.legiveis_aqui = lambda c: False
+            etapa = raiz / "etapa"
+            (etapa / "0").mkdir(parents=True)
+            (etapa / "0" / "x.xlsx").write_bytes(b"conteudo")
+            sw.copiar_arquivos_pelo_usuario = lambda c, t: ([str(etapa / "0" / "x.xlsx")], "", str(etapa))
+            ok = sinc._enviar_arquivos([r"G:\x.xlsx"])
+            checar("SYSTEM + so' o usuario le': manda a copia", ok and any(
+                m.get("e") == "inicio" and m["itens"][0]["nome"] == "x.xlsx" for m in enviadas),
+                str(enviadas)[:200])
+            checar("e a pasta temporaria some depois", not etapa.exists())
+
+            sw.copiar_arquivos_pelo_usuario = lambda c, t: ([], "'p' e' uma pasta", str(raiz / "outra"))
+            checar("o usuario recusou: nao manda e diz que nao mandou", not sinc._enviar_arquivos([r"G:\p"]))
+            sw.copiar_arquivos_pelo_usuario = lambda c, t: None
+            checar("sem como pedir ao usuario: nao manda", not sinc._enviar_arquivos([r"G:\p"]))
+
+            cw._CONTA_SYSTEM = False
+            chamado: list = []
+            sw.copiar_arquivos_pelo_usuario = lambda c, t: chamado.append(1)
+            sinc._mandar_arquivos = lambda c: True
+            sinc._enviar_arquivos([r"G:\p"])
+            checar("fora do SYSTEM o usuario nao e' incomodado", not chamado)
+        finally:
+            cw._CONTA_SYSTEM, arquivos.legiveis_aqui, sw.copiar_arquivos_pelo_usuario = salvos
+
+    # A retentativa: o laco de verdade, com o clipboard de mentira.
+    def chamadas(retorno: bool) -> int:
+        sinc = cw.Sincronizador(lambda m: None, threading.Event())
+        feitas: list = []
+        seq = [100]
+        sinc._ler_tudo = lambda: {"t": "clip", "fmt": "arquivos", "caminhos": [r"G:\a.xlsx"]}
+        sinc._enviar_arquivos = lambda c: feitas.append(c) or retorno
+        salvo = (cw.wcb.GetClipboardSequenceNumber, cw.INTERVALO)
+        cw.wcb.GetClipboardSequenceNumber = lambda: seq[0]
+        cw.INTERVALO = 0.02
+        try:
+            sinc._sequencia = 100
+            fio = threading.Thread(target=sinc._laco, daemon=True)
+            fio.start()
+            for _ in range(3):  # o usuario copia o MESMO arquivo tres vezes
+                seq[0] += 1
+                time.sleep(0.3)
+            sinc.parar.set()
+            fio.join(3)
+        finally:
+            cw.wcb.GetClipboardSequenceNumber, cw.INTERVALO = salvo
+        return len(feitas)
+
+    checar("envio recusado: copiar o mesmo arquivo de novo TENTA de novo", chamadas(False) == 3,
+           str(chamadas(False)))
+    checar("envio feito: o mesmo arquivo copiado de novo nao e' reenviado", chamadas(True) == 1)
+
+
 def teste_sair_da_bandeja_para_de_verdade() -> None:
     """O "Sair" do icone tem de parar o inicio automatico -- ou dizer por que.
 
@@ -4825,6 +4932,7 @@ def main() -> int:
     teste_retomada_exige_gesto()
     teste_uma_janela_por_vez()
     teste_arquivo_do_explorer_lido_pelo_usuario()
+    teste_arquivo_so_do_usuario_e_a_retentativa()
     teste_sair_da_bandeja_para_de_verdade()
     teste_supervisor_morre_com_o_pai()
     teste_desligar_hibernar_acordar()

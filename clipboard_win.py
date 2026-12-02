@@ -14,6 +14,7 @@ import contextlib
 import hashlib
 import io
 import logging
+import shutil
 import struct
 import threading
 import time
@@ -442,11 +443,41 @@ class Sincronizador(threading.Thread):
                               exc_info=True)
         log.info("clipboard recebido (%s)", msg["fmt"])
 
-    def _enviar_arquivos(self, caminhos: list[str]) -> None:
-        """Manda a selecao em blocos. Nada e' enviado se `preparar` recusar."""
+    def _enviar_arquivos(self, caminhos: list[str]) -> bool:
+        """Manda a selecao em blocos. Nada e' enviado se `preparar` recusar.
+
+        Devolve se mandou. Quem chama precisa saber: uma recusa NAO pode deixar a
+        impressao desta copia gravada, senao copiar o mesmo arquivo de novo -- o que
+        a pessoa faz quando "nao fez nada" -- e' ignorado em silencio.
+        """
+        temporaria = None
+        if _CONTA_SYSTEM and not arquivos.legiveis_aqui(caminhos):
+            # So' o usuario le' estes arquivos (Google Drive, unidade mapeada): ele
+            # os copia para uma pasta temporaria que o SYSTEM consegue ler.
+            copia = sessao_win.copiar_arquivos_pelo_usuario(
+                caminhos, arquivos.TETO_TRANSFERENCIA)
+            if copia is None:
+                arquivos._recusar("o agente nao le' estes arquivos e nao consegui "
+                                  "pedir ao usuario que os copie")
+                return False
+            copias, motivo, temporaria = copia
+            if not copias:
+                arquivos._recusar(motivo or "o usuario nao conseguiu ler os arquivos")
+                shutil.rmtree(temporaria, ignore_errors=True)
+                return False
+            log.info("copiei %d arquivo(s) pelo usuario logado: daqui (SYSTEM) "
+                     "eles nao se deixam ler", len(copias))
+            caminhos = copias
+        try:
+            return self._mandar_arquivos(caminhos)
+        finally:
+            if temporaria:
+                shutil.rmtree(temporaria, ignore_errors=True)
+
+    def _mandar_arquivos(self, caminhos: list[str]) -> bool:
         pronto = arquivos.preparar(caminhos)
         if pronto is None:
-            return
+            return False
         lista, total = pronto
         # O identificador nomeia a pasta no outro lado; o relogio basta, porque
         # ha' uma transferencia por vez e ela e' curta.
@@ -465,6 +496,7 @@ class Sincronizador(threading.Thread):
                     return
                 self.enviar(mensagem)
         log.info("clipboard enviado (arquivos)")
+        return True
 
     def run(self) -> None:
         self._sequencia = wcb.GetClipboardSequenceNumber()
@@ -548,7 +580,11 @@ class Sincronizador(threading.Thread):
                     self._ultima = marca
                 try:
                     if msg["fmt"] == "arquivos":
-                        self._enviar_arquivos(msg["caminhos"])
+                        if not self._enviar_arquivos(msg["caminhos"]):
+                            # Recusado (ver o log): copiar de novo tem que valer.
+                            with self._lock:
+                                if self._ultima == marca:
+                                    self._ultima = anterior
                     else:
                         self.enviar(msg)
                         log.info("clipboard enviado (%s)", msg["fmt"])

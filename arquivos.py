@@ -92,6 +92,24 @@ def _recusar(motivo: str) -> None:
     log.info("nao vou mandar os arquivos: %s", motivo)
 
 
+def legiveis_aqui(caminhos: list[str]) -> bool:
+    """Este processo consegue ABRIR todos os arquivos?
+
+    Falso para o que e' so' do usuario (Google Drive, unidade mapeada) quando
+    quem pergunta e' o agente SYSTEM: o `stat` ja' diz "Acesso negado".
+    """
+    for c in caminhos:
+        try:
+            p = pathlib.Path(c)
+            if p.is_dir():
+                continue  # pasta: `preparar` recusa com o motivo certo
+            with open(p, "rb") as f:
+                f.read(1)
+        except OSError:
+            return False
+    return True
+
+
 def preparar(caminhos: list[str]) -> tuple[list[pathlib.Path], int] | None:
     """(arquivos validos, soma dos tamanhos), ou None se nao da' para mandar.
 
