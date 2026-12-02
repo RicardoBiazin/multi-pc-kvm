@@ -307,6 +307,71 @@ def teste_janela_sem_segundo_icone() -> None:
            fechar(True, ativo=True) == ["bandeja"])
 
 
+def teste_rede_com_nome_repetido() -> None:
+    """Regressao (01/12/2026): a janela caiu com `Item PC-dir server already exists`.
+
+    O farol separa por instancia: a janela e o agente do MESMO PC se anunciam com
+    o mesmo nome. A arvore da rede usa o nome como iid, entao o 2o igual derrubava
+    a janela inteira (TclError no _laco_rede)."""
+    import interface
+    print("janela: lista da rede com o mesmo nome duas vezes")
+
+    def d(nome, ip, visto):
+        return {"nome": nome, "ip": ip, "porta": 24810, "papel": "servidor",
+                "chave": "abc", "ips": [ip], "versao": "2.9.0", "visto_em": visto}
+
+    class Arvore:
+        def __init__(self):
+            self.linhas = {}
+
+        def selection(self):
+            return ()
+
+        def get_children(self):
+            return tuple(self.linhas)
+
+        def delete(self, *iids):
+            for i in iids:
+                self.linhas.pop(i, None)
+
+        def insert(self, pai, pos, iid=None, text="", values=()):
+            if iid in self.linhas:  # o que o Tk faz
+                raise RuntimeError(f"Item {iid} already exists")
+            self.linhas[iid] = (text, values)
+
+        def exists(self, iid):
+            return iid in self.linhas
+
+    class Var:
+        def __init__(self, v=""):
+            self.v = v
+
+        def get(self):
+            return self.v
+
+        def set(self, v):
+            self.v = v
+
+    j = interface.Janela.__new__(interface.Janela)
+    j.farol = type("F", (), {"lista": lambda s: [
+        d("PC-dir server", "192.168.0.25", 10.0), d("PC-dir server", "192.168.0.99", 20.0),
+        d("PC-esq", "192.168.0.26", 5.0)]})()
+    j.arvore_rede = Arvore()
+    j.var_chave, j.var_porta, j.var_rede = Var("segredo"), Var("24810"), Var()
+    j._pc = lambda nome: None
+    try:
+        j._atualizar_rede()
+        ok, erro = True, ""
+    except Exception as exc:
+        ok, erro = False, str(exc)
+    checar("nome repetido nao derruba a janela", ok, erro)
+    checar("uma linha por nome", sorted(j.arvore_rede.linhas) == ["PC-dir server", "PC-esq"],
+           str(sorted(j.arvore_rede.linhas)))
+    checar("fica o anuncio mais recente",
+           j.arvore_rede.linhas.get("PC-dir server", ("", ()))[1][:1] == ("192.168.0.99",))
+    checar("e o botao Adicionar enxerga o mesmo", j._achados["PC-dir server"]["ip"] == "192.168.0.99")
+
+
 def teste_audio() -> None:
     """Audio entre PCs: pacote cifrado, UDP de verdade, sem placa de som."""
     import socket as so
@@ -4655,6 +4720,7 @@ def main() -> int:
     teste_shift_direito()
     teste_teclado_numerico()
     teste_janela_sem_segundo_icone()
+    teste_rede_com_nome_repetido()
     teste_agente_tira_o_icone()
     teste_audio()
     teste_audio_roteamento()

@@ -1244,8 +1244,15 @@ class Janela(tk.Tk):
         if self.farol is None:
             self.var_rede.set("busca na rede desligada")
             return
-        achados = self.farol.lista()
-        self._achados = {d["nome"]: d for d in achados}
+        # O farol separa por instancia (id), nao por nome: a janela e o agente do
+        # MESMO PC se anunciam com o mesmo nome. A arvore usa o nome como iid e
+        # um repetido derruba a janela ("Item ... already exists"). Fica o mais
+        # recente de cada nome.
+        por_nome = {}
+        for d in sorted(self.farol.lista(), key=lambda d: d.get("visto_em", 0.0)):
+            por_nome[d["nome"]] = d
+        achados = sorted(por_nome.values(), key=lambda d: d["nome"].lower())
+        self._achados = por_nome
         selecao = self.arvore_rede.selection()
         anterior = selecao[0] if selecao else None
         self.arvore_rede.delete(*self.arvore_rede.get_children())
