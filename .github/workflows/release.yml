@@ -104,7 +104,7 @@ jobs:
         # pelo mesmo download que o .exe.
         shell: bash
         run: |
-          ANEXOS=("dist/MultiPC-KVM.exe" "ligar-inicio-automatico.bat")
+          ANEXOS=("dist/MultiPC-KVM.exe" "ligar-inicio-automatico.bat" "ativar-agente-rust.bat" "desativar-agente-rust.bat")
           # O agente em Rust vai junto quando compilou: e' so' copiar para a pasta do
           # MultiPC-KVM.exe e ligar `agente_rust` no config.json.
           if [ -f rust/target/release/kvm-agente.exe ]; then ANEXOS+=("rust/target/release/kvm-agente.exe"); fi

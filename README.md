@@ -88,7 +88,7 @@ layout que você monta na janela.
    estiver igual ao do layout, o servidor o reconhece **pelo IP** e manda o nome
    certo.
 6. **Iniciar** em todos. O servidor pode subir por último; os clientes ficam
-   tentando reconectar sozinhos a cada 3 s.
+   tentando reconectar sozinhos a cada 1 s.
 
 O **servidor é a fonte única** do layout. Monte a lista e o mapa só nele; os
 clientes adotam e gravam o que ele mandar.

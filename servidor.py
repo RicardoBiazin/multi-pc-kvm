@@ -322,7 +322,7 @@ class Servidor:
                 pass
 
     def _avisar_uma_vez(self, chave: str, formato: str, *args) -> None:
-        """Evita encher o log: o cliente reconecta a cada 3s e repetiria sempre."""
+        """Evita encher o log: o cliente reconecta a cada 1s e repetiria sempre."""
         agora = time.monotonic()
         if agora - self._avisos.get(chave, 0.0) < 30:
             return

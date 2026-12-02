@@ -6,7 +6,7 @@ de configuração, o supervisor do início automático e o papel de servidor
 continuam em Python. Um agente Rust conversa com um servidor Python sem que ele
 perceba a diferença.
 
-**Estado: v0.5.0, papel CLIENTE (receber e injetar). Ainda não substitui nada**
+**Estado: v0.5.1, papel CLIENTE (receber e injetar). Ainda não substitui nada**
 — o `MultiPC-KVM.exe` não o usa. Nada aqui altera o programa que vai nos Releases.
 
 ## Por que
@@ -32,7 +32,7 @@ Faz, igual ao `cliente.py`: handshake HMAC + Fernet (`protocolo.rs`), ping/pong,
 saída por aresta (`sair`), regras da troca (troca desligada, canto, tela cheia),
 espera pela decisão do servidor com teto de 5 s, botões, roda, teclas (Shift
 direito sem prefixo, numpad por virtual-key), `bloquear`, "manter acordado",
-watchdog de servidor mudo (10 s), reconexão a cada 3 s, **descoberta do
+watchdog de servidor mudo (10 s), reconexão a cada 1 s, **descoberta do
 servidor** pelo farol UDP (se o IP do layout não responde mas o servidor se
 anuncia em outro, vai nele; `descoberta.rs`, só escuta) e **MACs das placas no
 hello** para o Wake-on-LAN do servidor (`redes.rs`), e **área de transferência

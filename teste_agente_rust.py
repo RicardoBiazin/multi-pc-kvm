@@ -663,7 +663,7 @@ def teste_queda_e_reconexao(exe) -> None:
         checar("servidor cai: agente devolve o controle", a.esperar_log(r"controle devolvido", 5) is not None)
         t0 = time.monotonic()
         checar("e reconecta sozinho", a.aceitar(8), a.texto_do_log()[-300:])
-        checar("reconexao em ate' ~4 s (espera de 3 s)", time.monotonic() - t0 < 5, f"{time.monotonic() - t0:.1f}s")
+        checar("reconexao em ate' ~2 s (espera de 1 s)", time.monotonic() - t0 < 2.5, f"{time.monotonic() - t0:.1f}s")
 
         # servidor mudo: nem ping. O watchdog fecha apos ~10 s.
         t0 = time.monotonic()
@@ -674,7 +674,7 @@ def teste_queda_e_reconexao(exe) -> None:
         a.enviar({"t": "recusado", "motivo": "nao achei este PC no layout"})
         checar("recusado: o agente registra o motivo", a.esperar_log(r"O SERVIDOR RECUSOU ESTE PC: nao achei este PC") is not None)
         t0 = time.monotonic()
-        checar("recusado: nao reconecta em 3 s (espera longa)", not a.aceitar(5), f"{time.monotonic() - t0:.1f}s")
+        checar("recusado: nao reconecta em 5 s (espera longa)", not a.aceitar(5), f"{time.monotonic() - t0:.1f}s")
     finally:
         a.encerrar()
 

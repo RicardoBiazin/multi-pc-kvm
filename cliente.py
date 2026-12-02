@@ -44,7 +44,7 @@ log = logging.getLogger("cliente")
 # modificador e' dada como cumprida e o servidor decide de fato.
 TODOS_OS_MODIFICADORES = frozenset({"shift", "ctrl"})
 
-ESPERA_RECONEXAO = 3.0
+ESPERA_RECONEXAO = 1.0  # era 3 s: o servidor reinicia ao bloquear a tela e cada segundo conta
 ESPERA_APOS_RECUSA = 15.0  # o servidor recusou por configuracao: insistir nao adianta
 FILA_MAXIMA = 2000  # eventos pendentes antes de comecar a descartar movimento
 TRAVA_APOS_RETORNO = 0.4  # s ignorando a borda local, para nao reentrar em seguida
@@ -352,7 +352,7 @@ class Cliente:
                     self._aplicando = False
                     self._sinal = time.monotonic()
         except Recusado as exc:
-            # Configuracao errada: reconectar em 3s so' encheria o log.
+            # Configuracao errada: reconectar em 1s so' encheria o log.
             self.ultimo_erro = str(exc)
             log.error("O SERVIDOR RECUSOU ESTE PC: %s", exc)
             espera = ESPERA_APOS_RECUSA
@@ -412,7 +412,7 @@ class Cliente:
                 return  # a conexao caiu; quem trata e' o laco de recepcao
 
     def _avisar_uma_vez(self, chave: str, formato: str, *args) -> None:
-        """Evita encher o log: tentamos reconectar a cada 3s, sempre com o mesmo erro."""
+        """Evita encher o log: tentamos reconectar a cada 1s, sempre com o mesmo erro."""
         agora = time.monotonic()
         if agora - self._avisos.get(chave, 0.0) < 30:
             return
