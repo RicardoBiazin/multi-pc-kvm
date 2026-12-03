@@ -1741,6 +1741,9 @@ def teste_fotografia_da_queda() -> None:
            and "Ethernet | Up" in linhas[0], str(linhas))
     checar("o script leva a porta do KVM", feitas and "24810" in feitas[0]
            and "__PORTA__" not in feitas[0])
+    # 03/12/2026: o ruido do driver do Google Drive escondia o stornvme 129 (reset do SSD)
+    checar("eventos: sem o ruido do Google Drive e so' aviso/erro",
+           feitas and "googledrivefs*" in feitas[0] and "-le 3" in feitas[0], feitas[0][-400:])
     checar("uma segunda queda logo em seguida e' pulada",
            not diagnostico.registrar_fotografia(Log(), "outra", "", 24810,
                                                 agora=1010.0, executar=lambda s: ""))

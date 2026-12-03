@@ -333,7 +333,12 @@ Get-NetTCPConnection | Where-Object { $_.RemotePort -eq __PORTA__ -or $_.LocalPo
   ForEach-Object { '{0}:{1} -> {2}:{3} {4}' -f $_.LocalAddress, $_.LocalPort,
                    $_.RemoteAddress, $_.RemotePort, $_.State }
 '--- eventos do sistema nos ultimos 3 minutos'
-Get-WinEvent -FilterHashtable @{LogName='System'; StartTime=(Get-Date).AddMinutes(-3)} -MaxEvents 20 |
+# O driver do Google Drive (googledrivefs*) escreve dezenas de linhas por segundo ao
+# remontar a unidade e empurrava para fora o que importa (03/12/2026: o `stornvme` 129,
+# reset do SSD, ficava de fora das 20 linhas). Fora ele, e so' o que e' aviso ou erro.
+Get-WinEvent -FilterHashtable @{LogName='System'; StartTime=(Get-Date).AddMinutes(-3)} |
+  Where-Object { $_.ProviderName -notlike 'googledrivefs*' -and $_.Level -le 3 } |
+  Select-Object -First 20 |
   ForEach-Object { '{0} | {1} | id {2} | {3}' -f $_.TimeCreated.ToString('HH:mm:ss'),
     $_.ProviderName, $_.Id, (($_.Message -split "`n")[0]) }
 """
