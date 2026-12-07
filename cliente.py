@@ -44,7 +44,7 @@ log = logging.getLogger("cliente")
 # modificador e' dada como cumprida e o servidor decide de fato.
 TODOS_OS_MODIFICADORES = frozenset({"shift", "ctrl"})
 
-ESPERA_RECONEXAO = 1.0  # era 3 s: o servidor reinicia ao bloquear a tela e cada segundo conta
+ESPERA_RECONEXAO = 0.5  # era 3 s, depois 1 s: o servidor reinicia ao bloquear a tela e cada instante conta
 ESPERA_APOS_RECUSA = 15.0  # o servidor recusou por configuracao: insistir nao adianta
 FILA_MAXIMA = 2000  # eventos pendentes antes de comecar a descartar movimento
 TRAVA_APOS_RETORNO = 0.4  # s ignorando a borda local, para nao reentrar em seguida
@@ -252,7 +252,7 @@ class Cliente:
                 self.ultimo_erro = str(exc)
                 self._avisar_uma_vez(
                     f"conectar:{exc}",
-                    "sem servidor em %s:%d (%s); tentando a cada %.0fs",
+                    "sem servidor em %s:%d (%s); tentando a cada %.1fs",
                     *destino, exc, ESPERA_RECONEXAO)
                 self.ao_mudar()
                 if self.parar.wait(ESPERA_RECONEXAO):
@@ -414,7 +414,7 @@ class Cliente:
                 return  # a conexao caiu; quem trata e' o laco de recepcao
 
     def _avisar_uma_vez(self, chave: str, formato: str, *args) -> None:
-        """Evita encher o log: tentamos reconectar a cada 1s, sempre com o mesmo erro."""
+        """Evita encher o log: tentamos reconectar a cada 0,5 s, sempre com o mesmo erro."""
         agora = time.monotonic()
         if agora - self._avisos.get(chave, 0.0) < 30:
             return

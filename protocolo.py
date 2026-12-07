@@ -28,6 +28,7 @@ import threading
 from cryptography.fernet import Fernet, InvalidToken
 
 PORTA_PADRAO = 24810
+TEMPO_PARA_ABRIR = 2.0  # s: teto para abrir a conexao TCP (o outro PC fora do ar nao pode segurar a tentativa)
 TAMANHO_MAXIMO = 32 * 1024 * 1024  # teto de sanidade por frame
 _CABECALHO = struct.Struct(">I")
 # Teto de ENVIO (ms). Um par travado enche o buffer TCP e faria o `sendall`
@@ -160,7 +161,10 @@ def aceitar(sock: socket.socket, segredo: str, info: dict) -> tuple[Conexao, dic
 
 def conectar(ip: str, porta: int, segredo: str, info: dict) -> tuple[Conexao, dict]:
     """Lado cliente do handshake. Devolve (conexao, hello do servidor)."""
-    sock = socket.create_connection((ip, porta), timeout=10)
+    # Na LAN a conexao abre em milissegundos. Com o outro PC fora do ar (ou o IP do
+    # layout velho) o SYN fica sem resposta e a tentativa durava 10 s: a "espera de
+    # 0,5 s" entre tentativas nunca valia. 2 s ainda sobra para uma rede lenta.
+    sock = socket.create_connection((ip, porta), timeout=TEMPO_PARA_ABRIR)
     sock.settimeout(None)
     conn = Conexao(sock, chave_fernet(segredo))
 

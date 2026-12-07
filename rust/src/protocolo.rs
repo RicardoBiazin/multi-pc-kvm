@@ -29,6 +29,9 @@ pub const TAMANHO_MAXIMO: usize = 32 * 1024 * 1024;
 /// Teto de ENVIO: um par travado encheria o buffer TCP e o `write` penduraria
 /// para sempre. Com o teto, o envio a um par travado falha em vez de travar.
 pub const TIMEOUT_ENVIO: Duration = Duration::from_millis(2000);
+/// Teto para abrir a conexao TCP. Com o outro PC fora do ar o SYN fica sem resposta:
+/// eram 10 s por tentativa, e a espera de 0,5 s entre tentativas nunca valia.
+pub const TEMPO_PARA_ABRIR: Duration = Duration::from_secs(2);
 /// Cadencia com que um `receber` pendurado olha se a conexao foi fechada.
 ///
 /// MEDIDO (01/12/2026, Windows 11): `shutdown(Both)` de OUTRA thread NAO acorda
@@ -263,7 +266,7 @@ fn abrir_tcp(ip: &str, porta: u16) -> io::Result<TcpStream> {
     };
     let mut ultimo = io::Error::new(io::ErrorKind::NotFound, format!("sem endereco para {ip}"));
     for a in enderecos {
-        match TcpStream::connect_timeout(&a, Duration::from_secs(10)) {
+        match TcpStream::connect_timeout(&a, TEMPO_PARA_ABRIR) {
             Ok(s) => return Ok(s),
             Err(e) => ultimo = e,
         }

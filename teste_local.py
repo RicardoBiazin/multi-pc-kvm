@@ -4360,6 +4360,28 @@ def teste_firewall_do_agente_rust() -> None:
         servico._firewall_do_rust_feito.clear()
 
 
+def teste_reconexao_rapida() -> None:
+    """Pedido de 07/12/2026: ao perder o PC da esquerda, a nova tentativa tem de vir em
+    0,5 s. A espera era 1 s e, com o outro PC fora do ar, cada tentativa ainda prendia
+    10 s no SYN sem resposta -- o intervalo real era ~11 s."""
+    import cliente
+    import protocolo
+
+    print("reconexao rapida")
+    checar("espera entre tentativas: 0,5 s", cliente.ESPERA_RECONEXAO == 0.5,
+           str(cliente.ESPERA_RECONEXAO))
+    checar("abrir a conexao tem teto curto", protocolo.TEMPO_PARA_ABRIR <= 2.0,
+           str(protocolo.TEMPO_PARA_ABRIR))
+    # Um IP da LAN sem dono (SYN sem resposta ou 'inacessivel'): nao pode passar do teto.
+    t0 = time.monotonic()
+    try:
+        protocolo.conectar("192.0.2.1", 24810, "chave", {})  # 192.0.2.0/24: reservado p/ documentacao
+    except Exception:
+        pass
+    gasto = time.monotonic() - t0
+    checar("tentativa contra IP sem resposta termina logo", gasto < 3.5, f"{gasto:.1f}s")
+
+
 def teste_sair_da_bandeja_para_de_verdade() -> None:
     """O "Sair" do icone tem de parar o inicio automatico -- ou dizer por que.
 
@@ -5008,6 +5030,7 @@ def main() -> int:
     teste_arquivo_do_explorer_lido_pelo_usuario()
     teste_arquivo_so_do_usuario_e_a_retentativa()
     teste_firewall_do_agente_rust()
+    teste_reconexao_rapida()
     teste_sair_da_bandeja_para_de_verdade()
     teste_supervisor_morre_com_o_pai()
     teste_desligar_hibernar_acordar()

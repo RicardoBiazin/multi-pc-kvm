@@ -33,7 +33,7 @@ use crate::tela;
 use crate::{aviso, depurar, erro, info};
 
 /// Era 3 s: o servidor reinicia ao bloquear a tela e cada segundo conta.
-const ESPERA_RECONEXAO: Duration = Duration::from_secs(1);
+const ESPERA_RECONEXAO: Duration = Duration::from_millis(500);
 /// O servidor recusou por configuracao: insistir nao adianta.
 const ESPERA_APOS_RECUSA: Duration = Duration::from_secs(15);
 /// Teto da espera pela resposta do servidor a um `sair`. Generoso de proposito:
@@ -137,7 +137,7 @@ impl Cliente {
         self.parado()
     }
 
-    /// Evita encher o log: tentamos reconectar a cada 1 s, sempre com o mesmo erro.
+    /// Evita encher o log: tentamos reconectar a cada 0,5 s, sempre com o mesmo erro.
     fn avisar_uma_vez(&mut self, chave: String, texto: String) {
         let agora = Instant::now();
         if let Some(antes) = self.avisos.get(&chave) {
@@ -202,7 +202,7 @@ impl Cliente {
                     self.avisar_uma_vez(
                         format!("conectar:{e}"),
                         format!(
-                            "sem servidor em {}:{} ({e}); tentando a cada {:.0}s",
+                            "sem servidor em {}:{} ({e}); tentando a cada {:.1}s",
                             destino.0,
                             destino.1,
                             ESPERA_RECONEXAO.as_secs_f64()
