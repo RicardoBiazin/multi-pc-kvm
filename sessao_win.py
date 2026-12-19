@@ -86,6 +86,41 @@ def desktop_de_entrada() -> str | None:
         handle.CloseDesktop()
 
 
+def _user32():
+    import ctypes
+    u = ctypes.WinDLL("user32", use_last_error=True)
+    u.OpenDesktopW.restype = ctypes.c_void_p
+    u.OpenDesktopW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_int,
+                               ctypes.c_uint32]
+    u.SetThreadDesktop.argtypes = [ctypes.c_void_p]
+    u.SetThreadDesktop.restype = ctypes.c_int
+    u.CloseDesktop.argtypes = [ctypes.c_void_p]
+    return u
+
+
+def entrar_no_desktop(nome: str) -> int:
+    """Poe a THREAD que chama no desktop `nome` e devolve o handle (nao feche
+    enquanto a thread estiver nele). Falha se a thread tem janela ou hook.
+
+    Por ctypes: o pywin32 nao expoe SetThreadDesktop (visto no teste).
+    """
+    import ctypes
+    u = _user32()
+    handle = u.OpenDesktopW(nome, 0, False, win32con.MAXIMUM_ALLOWED)
+    if not handle:
+        raise OSError(f"OpenDesktop({nome}) falhou: erro {ctypes.get_last_error()}")
+    if not u.SetThreadDesktop(handle):
+        erro = ctypes.get_last_error()
+        u.CloseDesktop(handle)
+        raise OSError(f"SetThreadDesktop({nome}) falhou: erro {erro}")
+    return handle
+
+
+def largar_desktop(handle: int) -> None:
+    """Fecha o handle de um desktop que a thread ja' deixou."""
+    _user32().CloseDesktop(handle)
+
+
 def meu_desktop() -> str | None:
     try:
         return _nome_do_desktop(

@@ -579,18 +579,103 @@ def injecao_funciona() -> tuple[bool, str]:
 # -- injecao ----------------------------------------------------------------
 
 
+# Agente "continuo" (servico.rodar_agente): em vez de morrer e renascer a cada
+# troca de desktop (bloqueio, senha, UAC) -- o que derrubava a conexao com o
+# servidor --, o processo fica e a THREAD que injeta input passa para o desktop
+# que recebe o teclado. So' vale para quem nasceu no Default: hook e janela
+# ficam presos ao desktop onde nasceram, mas na tela de bloqueio este PC so'
+# recebe (nao comanda ninguem), entao nao precisa de hook la'.
+SEGUIR_DESKTOP = False
+INTERVALO_SEGUIR_DESKTOP = 0.25  # s entre olhadas no desktop de entrada, por thread
+# Alguma thread nao conseguiu acompanhar o desktop: o agente volta ao modo antigo
+# (sair e deixar o supervisor relancar no desktop novo).
+seguir_desktop_falhou = threading.Event()
+_desktop_da_thread = threading.local()
+
+
+def acompanhar_desktop(forcar: bool = False) -> bool:
+    """Poe a thread que chama no desktop que recebe o teclado. True se mudou.
+
+    O SendInput so' entra no desktop da thread que o chama; de um processo que
+    nasceu no Default, na tela de bloqueio ele volta ACCESS_DENIED. SetThreadDesktop
+    resolve -- desde que a thread nao tenha janela nem hook (a da rede nao tem).
+    Barato de chamar a cada evento: olha o desktop de entrada so' de tempos em
+    tempos, e na hora quando o SendInput acaba de ser recusado (`forcar`).
+    """
+    if not SEGUIR_DESKTOP:
+        return False
+    estado = _desktop_da_thread
+    agora = time.monotonic()
+    if not forcar and agora < getattr(estado, "proxima", 0.0):
+        return False
+    estado.proxima = agora + INTERVALO_SEGUIR_DESKTOP
+    import sessao_win
+    entrada = sessao_win.desktop_de_entrada()
+    if entrada is None:  # instante da troca: tenta na proxima
+        return False
+    atual = getattr(estado, "nome", None) or sessao_win.meu_desktop()
+    if atual is not None and entrada.lower() == atual.lower():
+        estado.nome = atual
+        return False
+    try:
+        antigo = getattr(estado, "handle", None)
+        estado.handle = sessao_win.entrar_no_desktop(entrada)
+        estado.nome = entrada
+        if antigo is not None:
+            try:
+                sessao_win.largar_desktop(antigo)
+            except Exception:
+                pass
+        log.info("a thread %s acompanhou o desktop de entrada: %s -> %s",
+                 threading.current_thread().name, atual, entrada)
+        return True
+    except Exception as exc:
+        if not seguir_desktop_falhou.is_set():
+            log.warning("nao consegui acompanhar o desktop %s (%s); volto a "
+                        "reiniciar o agente a cada troca de desktop", entrada, exc)
+        seguir_desktop_falhou.set()
+        return False
+
+
 class Injetor:
     """Reproduz eventos recebidos da rede como se fossem input local."""
 
     def __init__(self):
         self.x0, self.y0, self.largura, self.altura = geometria_virtual()
         self._recusas = 0
+        self._recusas_seguindo = 0
 
     def _enviar(self, *entradas: INPUT) -> None:
+        acompanhar_desktop()
         vetor = (INPUT * len(entradas))(*entradas)
         enviados = user32.SendInput(len(entradas), vetor, ctypes.sizeof(INPUT))
         if enviados != len(entradas):
-            self._recusar(ctypes.get_last_error())
+            erro = ctypes.get_last_error()
+            # Recusado por ACCESS_DENIED = a tela mudou entre uma olhada e outra:
+            # acompanha na hora e tenta de novo, uma vez.
+            if erro == 5 and acompanhar_desktop(forcar=True):
+                enviados = user32.SendInput(len(entradas), vetor,
+                                            ctypes.sizeof(INPUT))
+                if enviados == len(entradas):
+                    self._recusas_seguindo = 0
+                    return
+                erro = ctypes.get_last_error()
+            # Acompanhando o desktop e o Windows AINDA recusa: a ideia nao vale
+            # nesta maquina. Volta ao modo antigo (o agente sai e o supervisor
+            # relanca no desktop novo) em vez de deixar a tela de senha sem teclado.
+            fora = getattr(_desktop_da_thread, "nome", None)
+            if (erro == 5 and SEGUIR_DESKTOP and fora
+                    and fora.lower() != "default"):
+                self._recusas_seguindo += 1
+                if (self._recusas_seguindo >= 5
+                        and not seguir_desktop_falhou.is_set()):
+                    log.warning("o SendInput segue recusado no desktop %s mesmo "
+                                "acompanhando-o; volto a reiniciar o agente a "
+                                "cada troca de desktop", fora)
+                    seguir_desktop_falhou.set()
+            self._recusar(erro)
+            return
+        self._recusas_seguindo = 0
 
     def _recusar(self, erro: int) -> None:
         """Diz POR QUE o SendInput foi recusado, sem encher o log.

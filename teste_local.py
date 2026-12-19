@@ -2177,7 +2177,7 @@ def teste_agente_tira_o_icone() -> None:
     servico._gravar_desktop = lambda d: None
     servico.INTERVALO_DE_VIGIA = 0
     try:
-        codigo = servico.rodar_agente({})
+        codigo = servico.rodar_agente({"agente_continuo": False})
     finally:
         (sessao_win.meu_desktop, sessao_win.desktop_de_entrada, motor.Motor,
          bandeja.criar, servico._gravar_desktop,
@@ -4400,6 +4400,132 @@ def teste_firewall_do_agente_rust() -> None:
         servico._firewall_do_rust_feito.clear()
 
 
+def teste_agente_continuo() -> None:
+    """Pedido de 19/12/2026: bloquear a tela e digitar a senha derrubava a conexao do
+    ESQ (o agente morria e renascia em cada desktop). Agora o agente que nasceu no
+    Default fica no ar e so' a thread que injeta input acompanha o desktop."""
+    import ctypes
+    import threading
+
+    import entrada_win as ew
+    import motor
+    import servico
+    import sessao_win
+
+    print("agente continuo (acompanha o desktop sem reconectar)")
+    d = servico.deve_sair_por_troca
+    checar("mesmo desktop: nao sai", not d("Default", "Default", True, False))
+    checar("sem saber o desktop: nao sai", not d("Default", None, False, False))
+    checar("modo antigo: Default -> Winlogon sai", d("Default", "Winlogon", False, False))
+    checar("continuo: Default -> Winlogon NAO sai", not d("Default", "Winlogon", True, False))
+    checar("continuo mas acompanhar falhou: volta a sair", d("Default", "Winlogon", True, True))
+
+    class MotorFalso:
+        voltas = 0
+
+        def __init__(self, cfg): pass
+        def iniciar(self, cfg): pass
+        def parar(self): pass
+
+        def ativo(self):
+            MotorFalso.voltas += 1
+            return MotorFalso.voltas < 4
+
+    antes = (sessao_win.meu_desktop, sessao_win.desktop_de_entrada, motor.Motor,
+             servico._gravar_desktop, servico.INTERVALO_DE_VIGIA, ew.SEGUIR_DESKTOP)
+    sessao_win.meu_desktop = lambda: "Default"
+    sessao_win.desktop_de_entrada = lambda: "Winlogon"
+    motor.Motor = MotorFalso
+    servico._gravar_desktop = lambda d: None
+    servico.INTERVALO_DE_VIGIA = 0
+    try:
+        import bandeja
+        criar = bandeja.criar
+        bandeja.criar = lambda *a, **k: None
+        try:
+            codigo = servico.rodar_agente({})
+            ligou = ew.SEGUIR_DESKTOP
+        finally:
+            bandeja.criar = criar
+        MotorFalso.voltas = 0
+        ew.SEGUIR_DESKTOP = False
+        bandeja.criar = lambda *a, **k: None
+        try:
+            sai = servico.rodar_agente({"agente_continuo": False})
+        finally:
+            bandeja.criar = criar
+        # Nasceu no Winlogon: nao e' continuo, sai quando o desktop vira Default.
+        sessao_win.meu_desktop = lambda: "Winlogon"
+        sessao_win.desktop_de_entrada = lambda: "Default"
+        ew.SEGUIR_DESKTOP = False
+        bandeja.criar = lambda *a, **k: None
+        try:
+            nascido = servico.rodar_agente({})
+            ligou_no_winlogon = ew.SEGUIR_DESKTOP
+        finally:
+            bandeja.criar = criar
+    finally:
+        (sessao_win.meu_desktop, sessao_win.desktop_de_entrada, motor.Motor,
+         servico._gravar_desktop, servico.INTERVALO_DE_VIGIA, ew.SEGUIR_DESKTOP) = antes
+    checar("nasceu no Default e o desktop virou Winlogon: continua (motor parou -> 1)",
+           codigo == 1, str(codigo))
+    checar("o agente continuo liga o acompanhamento do desktop", ligou)
+    checar("agente_continuo=false: sai pela troca de desktop",
+           sai == sessao_win.SAIDA_TROCOU_DESKTOP, str(sai))
+    checar("nasceu no Winlogon: NAO e' continuo (sai ao virar Default)",
+           nascido == sessao_win.SAIDA_TROCOU_DESKTOP and not ligou_no_winlogon,
+           f"{nascido} {ligou_no_winlogon}")
+
+    # A thread acompanha de verdade: um desktop de teste, criado so' para isto.
+    u = ctypes.WinDLL("user32", use_last_error=True)
+    u.CreateDesktopW.restype = ctypes.c_void_p
+    u.CreateDesktopW.argtypes = [ctypes.c_wchar_p, ctypes.c_void_p, ctypes.c_void_p,
+                                 ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p]
+    u.CloseDesktop.argtypes = [ctypes.c_void_p]
+    h = u.CreateDesktopW("KVMTesteAcompanhar", None, None, 0, 0x10000000, None)
+    if not h:
+        checar("criei um desktop de teste", False, str(ctypes.get_last_error()))
+        return
+    achados: dict = {}
+    entrada = ["KVMTesteAcompanhar"]
+    real = sessao_win.desktop_de_entrada
+    sessao_win.desktop_de_entrada = lambda: entrada[0]
+    ew.SEGUIR_DESKTOP = True
+    ew.seguir_desktop_falhou.clear()
+
+    def na_thread():
+        achados["antes"] = sessao_win.meu_desktop()
+        achados["mudou"] = ew.acompanhar_desktop(forcar=True)
+        achados["depois"] = sessao_win.meu_desktop()
+        achados["de_novo"] = ew.acompanhar_desktop(forcar=True)
+        entrada[0] = achados["antes"]
+        achados["voltou"] = ew.acompanhar_desktop(forcar=True)
+        achados["final"] = sessao_win.meu_desktop()
+        entrada[0] = "NaoExisteEsteDesktop"
+        achados["inexistente"] = ew.acompanhar_desktop(forcar=True)
+
+    t = threading.Thread(target=na_thread, name="teste-acompanha")
+    try:
+        t.start()
+        t.join(10)
+    finally:
+        sessao_win.desktop_de_entrada = real
+        ew.SEGUIR_DESKTOP = False
+    checar("a thread entra no desktop de entrada",
+           achados.get("mudou") is True and achados.get("depois") == "KVMTesteAcompanhar",
+           str(achados))
+    checar("sem mudanca de desktop, nao faz nada", achados.get("de_novo") is False)
+    checar("e volta ao anterior quando a entrada volta",
+           achados.get("voltou") is True and achados.get("final") == achados.get("antes"),
+           str(achados))
+    checar("a thread principal nao foi mexida",
+           sessao_win.meu_desktop() == achados.get("antes"))
+    checar("desktop que nao abre: avisa o agente (volta ao modo antigo)",
+           achados.get("inexistente") is False and ew.seguir_desktop_falhou.is_set())
+    ew.seguir_desktop_falhou.clear()
+    u.CloseDesktop(h)
+
+
 def teste_reconexao_rapida() -> None:
     """Pedido de 07/12/2026: ao perder o PC da esquerda, a nova tentativa tem de vir em
     0,5 s. A espera era 1 s e, com o outro PC fora do ar, cada tentativa ainda prendia
@@ -5071,6 +5197,7 @@ def main() -> int:
     teste_arquivo_so_do_usuario_e_a_retentativa()
     teste_firewall_do_agente_rust()
     teste_reconexao_rapida()
+    teste_agente_continuo()
     teste_sair_da_bandeja_para_de_verdade()
     teste_supervisor_morre_com_o_pai()
     teste_desligar_hibernar_acordar()

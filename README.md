@@ -181,6 +181,19 @@ Cada troca de desktop custa uma partida nova do `.exe`, e um `--onefile`
 extrai o pacote inteiro a cada partida — depois de desbloquear a tela há um
 intervalo até o teclado voltar a atravessar. É o preço de manter um arquivo só.
 
+**Agente contínuo (v2.10.0).** O agente que nasceu na área de trabalho (`Default`)
+**não morre mais** ao bloquear a tela, digitar a senha ou aparecer o UAC: a
+conexão com o servidor fica aberta, e só a *thread* que injeta teclado e mouse
+passa para o desktop que recebe a entrada (`SetThreadDesktop`, como o Synergy
+faz). Hook e janela ficam presos ao desktop onde nasceram, mas na tela de
+bloqueio este PC só **recebe** — não precisa de hook lá. O agente que nasce
+fora do `Default` (boot, tela de bloqueio já ativa) continua como antes: o em
+Rust atende a senha e, ao entrar na área de trabalho, o supervisor lança o
+Python contínuo. Se acompanhar o desktop falhar nesta máquina (a thread não
+entra, ou o Windows segue recusando o `SendInput`), o agente volta sozinho ao
+modo antigo e avisa no log. Para desligar: `"agente_continuo": false` no
+`config.json`.
+
 Arquivo **copiado no Explorer** é lido por um processo do usuário logado, e não
 pelo agente: o Explorer publica arquivo por OLE, com os formatos entregues sob
 demanda por ele mesmo, e o agente — que é SYSTEM, outra conta — dali só enxerga

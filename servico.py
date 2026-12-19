@@ -677,12 +677,31 @@ def _abrir_janela() -> None:
         log.warning("nao consegui abrir a janela pela bandeja", exc_info=True)
 
 
+def deve_sair_por_troca(meu: str | None, entrada: str | None, continuo: bool,
+                        seguir_falhou: bool) -> bool:
+    """O agente deve sair para o supervisor relanca-lo no desktop de entrada?
+
+    Nao, se o desktop e' o mesmo (ou ainda nao da' para saber). Tambem nao se
+    for o agente CONTINUO -- nasceu no Default e a thread que injeta acompanha o
+    desktop (entrada_win.acompanhar_desktop): assim a conexao com o servidor
+    sobrevive ao bloqueio e a' senha. Se acompanhar falhou, volta ao modo antigo.
+    """
+    if entrada is None or meu is None:
+        return False
+    if entrada.lower() == meu.lower():
+        return False
+    return not (continuo and not seguir_falhou)
+
+
 def rodar_agente(cfg: dict) -> int:
     """Sobe o motor e vigia o desktop de entrada. Devolve o codigo de saida.
 
     Sai com SAIDA_TROCOU_DESKTOP quando a tela bloqueia (ou desbloqueia): hook
     e SendInput valem para um desktop so', entao quem atende o desktop novo tem
-    de ser um processo novo -- o supervisor o lanca.
+    de ser um processo novo -- o supervisor o lanca. EXCETO o agente "continuo"
+    (v2.10.0): quem nasceu no Default fica e a thread que injeta acompanha o
+    desktop, para a conexao nao cair no bloqueio nem na senha (ver
+    `deve_sair_por_troca`).
     """
     import motor
 
@@ -690,11 +709,21 @@ def rodar_agente(cfg: dict) -> int:
     log.info("agente no desktop %s (entrada: %s)", meu,
              sessao_win.desktop_de_entrada())
 
+    import entrada_win as ew
+    continuo = (bool(cfg.get("agente_continuo", True)) and meu is not None
+                and meu.lower() == DESKTOP_PADRAO.lower())
+    if continuo:
+        ew.SEGUIR_DESKTOP = True
+        log.info("agente continuo: fica no ar na tela de bloqueio e na senha "
+                 "(a conexao nao cai); \"agente_continuo\": false no config.json "
+                 "volta a reiniciar a cada troca de desktop")
+
     def trocou() -> str | None:
         entrada = sessao_win.desktop_de_entrada()
-        if entrada is None or meu is None:  # instante da troca: nao concluir nada
+        if not deve_sair_por_troca(meu, entrada, continuo,
+                                   ew.seguir_desktop_falhou.is_set()):
             return None
-        return None if entrada.lower() == meu.lower() else entrada
+        return entrada
 
     alvo = trocou()
     if alvo:  # nasceu no desktop errado -- a tela mudou entre o lance e o start
