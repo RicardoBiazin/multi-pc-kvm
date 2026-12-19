@@ -59,6 +59,30 @@ def dns_reverso_confere(ip: str, nome: str, resolver=socket.gethostbyaddr,
     aceitos = {nome.strip().lower(), host.split(".")[0].strip().lower()} - {""}
     return "confere" if rotulo in aceitos else "diferente"
 
+# O DNS reverso sem resposta custava ~3 s EM TODA conexao: a cada troca de desktop
+# (tela de bloqueio, senha) o agente reconecta, e o servidor ficava esperando o
+# mesmo DNS mudo de novo antes de aceitar. Lembra o veredito por um tempo; so'
+# "diferente" (que recusa) nunca fica guardado.
+DNS_CACHE_VALE = 600.0
+_dns_cache: dict[tuple[str, str, str], tuple[str, float]] = {}
+
+
+def dns_reverso_com_cache(ip: str, nome: str, host: str = "",
+                          resolver=socket.gethostbyaddr, prazo: float = 3.0,
+                          agora=time.monotonic) -> str:
+    chave = (ip, nome.strip().lower(), host.strip().lower())
+    t = agora()
+    guardado = _dns_cache.get(chave)
+    if guardado is not None and t - guardado[1] < DNS_CACHE_VALE:
+        return guardado[0]
+    veredito = dns_reverso_confere(ip, nome, resolver, prazo, host)
+    if veredito == "diferente":
+        _dns_cache.pop(chave, None)
+    else:
+        _dns_cache[chave] = (veredito, t)
+    return veredito
+
+
 FILA_MAXIMA = 2000  # eventos pendentes antes de comecar a descartar movimento
 INTERVALO_PING = 2.5
 # Sem NENHUMA resposta do cliente por este tempo, ele e' dado como travado e o
@@ -546,8 +570,8 @@ class Servidor:
                      "layout deste servidor", anunciado, endereco[0], nome)
         veredito = "confere"
         if self.politica.validar_dns_reverso:
-            veredito = dns_reverso_confere(endereco[0], nome,
-                                           host=str(ola.get("host") or ""))
+            veredito = dns_reverso_com_cache(endereco[0], nome,
+                                             host=str(ola.get("host") or ""))
             if veredito == "sem resposta":
                 self._avisar_uma_vez(
                     f"dns-sem:{nome}", "o DNS reverso de %s nao respondeu: nao ha' "

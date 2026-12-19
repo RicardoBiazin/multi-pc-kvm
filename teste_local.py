@@ -985,6 +985,29 @@ def teste_politica_da_troca() -> None:
     checar("DNS lento estoura o prazo e fica 'sem resposta'",
            srvmod.dns_reverso_confere("10.0.0.1", "PC-esq", lento, prazo=0.2) == "sem resposta"
            and time.monotonic() - t0 < 0.9)
+    chamadas = []
+
+    def mudo_contado(ip):
+        chamadas.append(ip)
+        raise OSError("sem reverso")
+
+    srvmod._dns_cache.clear()
+    relogio = [1000.0]
+    v1 = srvmod.dns_reverso_com_cache("10.0.0.9", "PC-esq", resolver=mudo_contado,
+                                      agora=lambda: relogio[0])
+    v2 = srvmod.dns_reverso_com_cache("10.0.0.9", "PC-esq", resolver=mudo_contado,
+                                      agora=lambda: relogio[0] + 5)
+    checar("DNS reverso mudo so' e' consultado 1x (reconexao nao espera 3 s de novo)",
+           v1 == v2 == "sem resposta" and len(chamadas) == 1)
+    srvmod.dns_reverso_com_cache("10.0.0.9", "PC-esq", resolver=mudo_contado,
+                                 agora=lambda: relogio[0] + srvmod.DNS_CACHE_VALE + 1)
+    checar("o veredito do DNS reverso vence depois do prazo e consulta de novo",
+           len(chamadas) == 2)
+    srvmod.dns_reverso_com_cache("10.0.0.8", "PC-dir", resolver=resolver_ok,
+                                 agora=lambda: relogio[0])
+    checar("'diferente' (recusa) nunca fica guardado",
+           ("10.0.0.8", "pc-dir", "") not in srvmod._dns_cache)
+    srvmod._dns_cache.clear()
     checar("IP de fora das sub-redes nao e' da mesma sub-rede",
            not srvmod.ip_na_mesma_subrede("8.8.8.8"))
 

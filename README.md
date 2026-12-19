@@ -284,7 +284,7 @@ leitura (exceto o cursor desenhado, que é de cada PC).
 | **Compartilhar a área de transferência** | desligada, nada sai e nada é gravado (texto, imagem e arquivos) |
 | **Avisos na bandeja** | balão quando a troca liga/desliga, o modo vários PCs muda, ou a conexão cai/volta |
 | **Só aceitar PCs da mesma sub-rede** | o servidor recusa conexões vindas de fora das redes dele |
-| **Validar o IP pelo DNS reverso** | recusa o PC só se o DNS reverso do IP disser **outro** nome (vale o nome do layout ou o nome de rede do PC). Sem resposta do DNS, aceita e avisa no log: até a v2.7.2 recusava, e trancou a esquerda na tela de senha (28/11/2026) |
+| **Validar o IP pelo DNS reverso** | recusa o PC só se o DNS reverso do IP disser **outro** nome (vale o nome do layout ou o nome de rede do PC). Sem resposta do DNS, aceita e avisa no log: até a v2.7.2 recusava, e trancou a esquerda na tela de senha (28/11/2026). O veredito fica guardado 10 min por PC: antes cada reconexão (tela de bloqueio, senha) esperava até 3 s pelo DNS mudo (v2.9.8) |
 | **Acordar os outros PCs ao mexer** | Wake-on-LAN (abaixo): ao ligar o programa, ao este PC acordar e ao voltar a mexer depois de 2 min parado, manda o pacote aos PCs que estão fora |
 | **Desenhar o cursor** | num PC **sem mouse** o Windows não mostra o cursor; esta opção desenha uma setinha que acompanha a posição |
 
