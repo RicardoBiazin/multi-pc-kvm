@@ -514,6 +514,7 @@ Sem elevação o Windows bloqueia captura e injeção sobre janelas elevadas
 | `app.py` | Ponto de entrada: abre a janela, ou `--sem-janela` para subir direto |
 | `interface.py` | Janela tkinter: papel, lista de PCs, mapa arrastável, rede, log |
 | `descoberta.py` | Farol UDP: anuncia este PC e acha os outros na LAN |
+| (v2.9.9) | O servidor manda ao cliente o layout com o IP **pelo qual o cliente chegou**: se o IP gravado do servidor mudou (DHCP), o cliente adota o certo na primeira conexão e para de perder ~2 s tentando o antigo a cada reconexão |
 | `audio.py` | Áudio entre PCs: captura WASAPI, UDP cifrado (AES-GCM), saída por origem |
 | `politica.py` | Regras da troca de PC (cantos, Shift/Ctrl, tela cheia, ligar/desligar) e atalhos de ação |
 | `cursor_virtual.py` | Setinha desenhada por janela transparente, para PC sem mouse |

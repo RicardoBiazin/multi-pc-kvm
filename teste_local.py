@@ -985,6 +985,23 @@ def teste_politica_da_troca() -> None:
     checar("DNS lento estoura o prazo e fica 'sem resposta'",
            srvmod.dns_reverso_confere("10.0.0.1", "PC-esq", lento, prazo=0.2) == "sem resposta"
            and time.monotonic() - t0 < 0.9)
+    class SockFalso:
+        def __init__(self, ip):
+            self.ip = ip
+
+        def getsockname(self):
+            return (self.ip, 24810)
+
+    base = [{"nome": "PC-dir server", "ip": "192.168.0.25", "servidor": True},
+            {"nome": "PC-esq", "ip": "192.168.0.6", "servidor": False}]
+    novo = srvmod.layout_para_cliente(base, "PC-dir server", SockFalso("192.168.0.12"))
+    checar("o layout enviado traz o IP pelo qual o cliente chegou (DHCP mudou o do servidor)",
+           novo[0]["ip"] == "192.168.0.12" and novo[1]["ip"] == "192.168.0.6"
+           and base[0]["ip"] == "192.168.0.25")
+    checar("IP igual ou loopback: layout intacto",
+           srvmod.layout_para_cliente(base, "PC-dir server", SockFalso("192.168.0.25")) == base
+           and srvmod.layout_para_cliente(base, "PC-dir server", SockFalso("127.0.0.1")) == base)
+
     chamadas = []
 
     def mudo_contado(ip):

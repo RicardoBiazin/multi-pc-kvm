@@ -59,6 +59,24 @@ def dns_reverso_confere(ip: str, nome: str, resolver=socket.gethostbyaddr,
     aceitos = {nome.strip().lower(), host.split(".")[0].strip().lower()} - {""}
     return "confere" if rotulo in aceitos else "diferente"
 
+def layout_para_cliente(pcs: list[dict], eu: str, sock) -> list[dict]:
+    """O layout que vai para o cliente, com o IP do servidor que FUNCIONOU.
+
+    Se o IP gravado do servidor nao e' mais o dele (DHCP: PC-dir passou de .25
+    para .12), o cliente tentava ali primeiro e perdia ~2 s em CADA reconexao
+    (tela de bloqueio, senha) ate' o farol dizer o endereco certo. O endereco
+    local do proprio socket e' justamente o IP pelo qual o cliente chegou.
+    """
+    try:
+        aqui = sock.getsockname()[0]
+    except OSError:
+        return pcs
+    if not aqui or aqui.startswith("127.") or ":" in aqui:
+        return pcs
+    return [{**p, "ip": aqui} if p.get("nome") == eu and p.get("ip") != aqui else p
+            for p in pcs]
+
+
 # O DNS reverso sem resposta custava ~3 s EM TODA conexao: a cada troca de desktop
 # (tela de bloqueio, senha) o agente reconecta, e o servidor ficava esperando o
 # mesmo DNS mudo de novo antes de aceitar. Lembra o veredito por um tempo; so'
@@ -592,7 +610,8 @@ class Servidor:
         # O servidor e' a fonte unica do layout: o cliente adota o que vem daqui.
         try:
             conn.enviar({"t": "config", "seu_nome": nome, "servidor": self.eu,
-                         "layout": self.layout.para_config(),
+                         "layout": layout_para_cliente(self.layout.para_config(),
+                                                       self.eu, sock),
                          "opcoes": self.politica.para_clientes()})
         except Exception as exc:
             log.warning("nao consegui mandar o layout para '%s': %s", nome, exc)
