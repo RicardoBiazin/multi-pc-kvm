@@ -53,6 +53,9 @@ INTERVALO = 0.3  # segundos entre verificacoes
 # perde inteira e para quem copiou o programa simplesmente parou.
 TENTATIVAS_DE_LEITURA = 5
 ESPERA_ENTRE_LEITURAS = 0.15
+# Copia que CHEGOU e o Windows nao deixou gravar (outro programa com o clipboard
+# aberto): quantos ciclos de INTERVALO insistir antes de desistir.
+TENTATIVAS_DE_GRAVACAO = 10
 
 
 # O clipboard aberto pertence ao *processo*, nao a' thread: se a thread de rede
@@ -397,6 +400,8 @@ class Sincronizador(threading.Thread):
         self._lock = threading.Lock()
         self._recepcao = arquivos.Recepcao()
         self._falhas = 0  # ciclos que morreram na excecao, para o log ralear
+        # (mensagem, tentativas que restam) da copia recebida que ainda nao entrou.
+        self._a_gravar: tuple[dict, int] | None = None
         # Opcao "compartilhar area de transferencia". Desligada, nada sai deste
         # PC e nada que chega e' gravado nele -- a thread continua de pe', para
         # religar sem reconectar.
@@ -423,25 +428,58 @@ class Sincronizador(threading.Thread):
         # O lock fica preso durante toda a escrita: se o poller rodasse no meio,
         # veria o conteudo novo e o devolveria ao outro PC (eco).
         with self._lock:
-            self._ultima = impressao(msg)
+            self._a_gravar = None  # chegou coisa mais nova
             try:
-                escrever(msg)
+                self._gravar(msg)
             except Exception:
-                log.warning("falha ao gravar no clipboard", exc_info=True)
+                log.warning("falha ao gravar no clipboard; vou tentar de novo",
+                            exc_info=True)
+                self._a_gravar = (msg, TENTATIVAS_DE_GRAVACAO)
                 return
-            # A nossa propria escrita incrementa a sequencia; absorve-la aqui.
-            self._sequencia = wcb.GetClipboardSequenceNumber()
-            if msg["fmt"] == "imagem":
-                # Reler: o PNG que sai do clipboard pode nao ser byte a byte o
-                # que entrou, e a impressao precisa bater no proximo ciclo.
-                try:
-                    relido = ler()
-                    if relido is not None:
-                        self._ultima = impressao(relido)
-                except Exception:
-                    log.debug("nao foi possivel reler a imagem aplicada",
-                              exc_info=True)
         log.info("clipboard recebido (%s)", msg["fmt"])
+
+    def _gravar(self, msg: dict) -> None:
+        """Poe `msg` no clipboard local. Chamar com `_lock` preso.
+
+        Se falhar, a impressao VOLTA: com ela gravada, copiar aqui a mesma coisa
+        seria ignorado, como se ja' tivesse vindo do outro PC.
+        """
+        anterior, self._ultima = self._ultima, impressao(msg)
+        try:
+            escrever(msg)
+        except Exception:
+            self._ultima = anterior
+            raise
+        # A nossa propria escrita incrementa a sequencia; absorve-la aqui.
+        self._sequencia = wcb.GetClipboardSequenceNumber()
+        if msg["fmt"] == "imagem":
+            # Reler: o PNG que sai do clipboard pode nao ser byte a byte o
+            # que entrou, e a impressao precisa bater no proximo ciclo.
+            try:
+                relido = ler()
+                if relido is not None:
+                    self._ultima = impressao(relido)
+            except Exception:
+                log.debug("nao foi possivel reler a imagem aplicada",
+                          exc_info=True)
+
+    def _insistir(self) -> None:
+        """Tenta de novo a copia recebida que nao entrou. Com `_lock` preso, e so'
+        quando ninguem copiou nada aqui: uma copia local e' mais nova e vale mais."""
+        if self._a_gravar is None:
+            return
+        msg, restam = self._a_gravar
+        try:
+            self._gravar(msg)
+        except Exception as exc:
+            if restam > 1:
+                self._a_gravar = (msg, restam - 1)
+                return
+            log.warning("desisti de gravar no clipboard a copia que chegou (%s): %s",
+                        msg["fmt"], exc)
+        else:
+            log.info("clipboard recebido (%s), numa nova tentativa", msg["fmt"])
+        self._a_gravar = None
 
     def _enviar_arquivos(self, caminhos: list[str]) -> bool:
         """Manda a selecao em blocos. Nada e' enviado se `preparar` recusar.
@@ -555,9 +593,11 @@ class Sincronizador(threading.Thread):
                     # So' acompanha: o que for copiado agora nao sai, e nao sai
                     # tambem quando o compartilhamento voltar.
                     self._sequencia = sequencia
+                    self._a_gravar = None
                     continue
                 with self._lock:
                     if sequencia == self._sequencia:
+                        self._insistir()
                         continue
                 # A sequencia so' e' confirmada depois de uma leitura que deu
                 # certo -- senao uma falha transitoria perderia a mudanca.
@@ -576,6 +616,7 @@ class Sincronizador(threading.Thread):
                                      ", ".join(formatos_no_clipboard())
                                      or "nada")
                         continue
+                    self._a_gravar = None  # a copia feita aqui e' mais nova
                     anterior = self._ultima
                     self._ultima = marca
                 try:

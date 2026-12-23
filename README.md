@@ -97,6 +97,14 @@ Na coluna *Chave* do painel de rede: **confere** quer dizer que aquele PC está
 com a mesma chave que você; **outra** avisa antes de tentar conectar e falhar.
 A chave em si não trafega no anúncio — só os 8 primeiros dígitos do hash dela.
 
+> **Use a chave do botão Gerar.** Uma senha curta ou conhecida pode ser descoberta
+> por qualquer um na mesma rede: basta comparar esses 8 dígitos com os de uma lista
+> de senhas comuns. Com a chave na mão, dá para controlar os PCs e ler o que você
+> digita. Desde a v2.10.1 a janela avisa em vermelho quando a chave é fraca (menos
+> de 16 caracteres, ou poucos caracteres diferentes), e o log também. Ela continua
+> funcionando: o aviso não bloqueia. Para trocar sem ficar de fora: **Gerar** e
+> **Copiar** no servidor, cole e salve no cliente, e só então salve no servidor.
+
 ## Iniciar com o Windows (e na tela de bloqueio)
 
 Marque **Iniciar com o Windows** na janela de configuração. Isso registra uma
@@ -193,6 +201,12 @@ Python contínuo. Se acompanhar o desktop falhar nesta máquina (a thread não
 entra, ou o Windows segue recusando o `SendInput`), o agente volta sozinho ao
 modo antigo e avisa no log. Para desligar: `"agente_continuo": false` no
 `config.json`.
+
+**Bloquear a tela enquanto comanda outro PC (v2.10.1).** Com Win+L (ou UAC, ou
+Ctrl+Alt+Del) o teclado físico passa para a tela segura **deste** PC, e o hook não vê
+a tecla subir: o Win ficava preso no outro PC, e o cursor continuava lá depois de
+desbloquear. Agora o que estava apertado é solto no outro PC e o comando volta para
+este. Se quem comanda é o **outro** PC, nada muda: é ele quem digita a senha aqui.
 
 Arquivo **copiado no Explorer** é lido por um processo do usuário logado, e não
 pelo agente: o Explorer publica arquivo por OLE, com os formatos entregues sob
@@ -375,7 +389,21 @@ quem está na v2.8.0 ou antes troca o `.exe` à mão uma vez, ou atualiza pelo i
 A atualização reinicia o KVM por alguns segundos. Só o `.exe` se atualiza; do código
 -fonte, use `git pull`. O primeiro `.exe` com este recurso (v2.7.0) ainda é trocado à mão.
 
+## Quando o outro lado não responde
+
+- **Handshake com prazo (v2.10.1).** Quem aceita a conexão e não responde em 5 s é
+  largado, dos dois lados. Antes o cliente esperava para sempre.
+- **Envio pela metade fecha a conexão (v2.10.1).** Se um envio falha no meio, a
+  conexão é fechada e refeita; o resto do pacote embaralharia os seguintes.
+- **Cópia que chegou com o clipboard ocupado (v2.10.1).** O programa tenta gravar de
+  novo por alguns segundos. Se nesse meio-tempo você copiar algo aqui, vale o seu.
+
 ## Segurança do `config.json`
+
+O arquivo é gravado ao lado e trocado de uma vez (v2.10.1), com a mesma permissão:
+uma queda de energia no meio não deixa mais um arquivo pela metade. E se ele já
+estiver ilegível, mudar o volume ou o áudio não grava nada, em vez de apagar a chave
+e o layout.
 
 O `config.json` guarda a **chave compartilhada**: quem a lê entra na rede do KVM e
 passa a injetar teclas e cliques. Ao lado do `.exe` ele herdaria a permissão da

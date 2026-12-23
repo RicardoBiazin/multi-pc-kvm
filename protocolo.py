@@ -24,6 +24,7 @@ import secrets
 import socket
 import struct
 import threading
+import time
 
 from cryptography.fernet import Fernet, InvalidToken
 
@@ -37,6 +38,16 @@ _CABECALHO = struct.Struct(">I")
 # saudaveis. Com este teto, o envio a um par travado levanta em vez de travar; o
 # recv continua bloqueante de proposito (a thread dele so' vive esperando).
 TIMEOUT_ENVIO_MS = 2000
+# O teto acima vale por chamada: um frame grande (bloco de arquivo, ~2,7 MB) num
+# Wi-Fi lento estouraria os 2 s mesmo ANDANDO. Em pedacos, estourar quer dizer que
+# nada passou em 2 s.
+PEDACO_DE_ENVIO = 64 * 1024
+# Teto do handshake INTEIRO. Quem aceita o TCP e nao fala (processo travado, outra
+# coisa ouvindo na porta) prendia o cliente para sempre: o vigia da conexao so' existe
+# depois do handshake, e desde o agente continuo (v2.10.0) nada mais o reinicia.
+PRAZO_DO_HANDSHAKE = 5.0
+# Antes de provar a chave, ninguem precisa de um frame maior que isto.
+TETO_NO_HANDSHAKE = 64 * 1024
 
 
 class ErroProtocolo(Exception):
@@ -58,6 +69,7 @@ class Conexao:
         self._lock_envio = threading.Lock()
         self._fechada = False
         self.motivo_do_fecho = ""
+        self._limite: float | None = None  # so' durante o handshake
         self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         # Só o ENVIO ganha teto (ver TIMEOUT_ENVIO_MS). No Windows o SO_SNDTIMEO
         # e' um DWORD em milissegundos; best-effort para nao quebrar em outros SO.
@@ -66,16 +78,40 @@ class Conexao:
         except OSError:
             pass
 
+    # -- prazo do handshake --------------------------------------------------
+
+    def _comecar_handshake(self) -> None:
+        self._limite = time.monotonic() + PRAZO_DO_HANDSHAKE
+
+    def _terminar_handshake(self) -> None:
+        """Daqui em diante o recv volta a esperar o quanto for preciso."""
+        self._limite = None
+        self.sock.settimeout(None)
+
     # -- frames crus ---------------------------------------------------------
 
     def _enviar_bruto(self, payload: bytes) -> None:
+        quadro = memoryview(_CABECALHO.pack(len(payload)) + payload)
         with self._lock_envio:
-            self.sock.sendall(_CABECALHO.pack(len(payload)) + payload)
+            try:
+                for i in range(0, len(quadro), PEDACO_DE_ENVIO):
+                    self.sock.sendall(quadro[i:i + PEDACO_DE_ENVIO])
+            except OSError as exc:
+                # O frame pode ter ido pela METADE: o outro lado leria o proximo a
+                # partir do meio deste. A conexao nao serve mais, e quem chamou
+                # (`difundir`, por exemplo) pode ignorar a excecao.
+                self.fechar(f"o envio falhou ({exc})")
+                raise
 
     def _receber_exato(self, n: int) -> bytes:
         partes = []
         faltam = n
         while faltam:
+            if self._limite is not None:
+                resta = self._limite - time.monotonic()
+                if resta <= 0:
+                    raise TimeoutError("prazo do handshake esgotado")
+                self.sock.settimeout(resta)
             pedaco = self.sock.recv(faltam)
             if not pedaco:
                 raise ConnectionError("conexao encerrada pelo outro lado")
@@ -85,7 +121,8 @@ class Conexao:
 
     def _receber_bruto(self) -> bytes:
         (tamanho,) = _CABECALHO.unpack(self._receber_exato(4))
-        if tamanho > TAMANHO_MAXIMO:
+        teto = TAMANHO_MAXIMO if self._limite is None else TETO_NO_HANDSHAKE
+        if tamanho > teto:
             raise ErroProtocolo(f"frame de {tamanho} bytes excede o teto")
         return self._receber_exato(tamanho)
 
@@ -133,6 +170,7 @@ def _assinar(segredo: str, nonce: bytes) -> str:
 def aceitar(sock: socket.socket, segredo: str, info: dict) -> tuple[Conexao, dict]:
     """Lado servidor do handshake. Devolve (conexao, hello do cliente)."""
     conn = Conexao(sock, chave_fernet(segredo))
+    conn._comecar_handshake()
     nonce = secrets.token_bytes(32)
     conn._enviar_bruto(nonce)
 
@@ -143,6 +181,11 @@ def aceitar(sock: socket.socket, segredo: str, info: dict) -> tuple[Conexao, dic
         raise ErroProtocolo(
             "a CHAVE deste PC e' diferente da do outro -- compare as duas e "
             "use a mesma nos dois") from None
+    except TimeoutError:
+        conn.fechar()
+        raise ErroProtocolo(
+            f"quem conectou nao se apresentou em {PRAZO_DO_HANDSHAKE:.0f} s"
+        ) from None
     except (ConnectionError, OSError) as exc:
         conn.fechar()
         raise ErroProtocolo(
@@ -156,6 +199,7 @@ def aceitar(sock: socket.socket, segredo: str, info: dict) -> tuple[Conexao, dic
                             "compare as duas e use a mesma nos dois")
 
     conn.enviar({"ok": True, **info})
+    conn._terminar_handshake()
     return conn, resposta
 
 
@@ -165,25 +209,40 @@ def conectar(ip: str, porta: int, segredo: str, info: dict) -> tuple[Conexao, di
     # layout velho) o SYN fica sem resposta e a tentativa durava 10 s: a "espera de
     # 0,5 s" entre tentativas nunca valia. 2 s ainda sobra para uma rede lenta.
     sock = socket.create_connection((ip, porta), timeout=TEMPO_PARA_ABRIR)
-    sock.settimeout(None)
     conn = Conexao(sock, chave_fernet(segredo))
+    conn._comecar_handshake()
+    try:
+        return conn, _apresentar(conn, segredo, info)
+    except TimeoutError:
+        conn.fechar()
+        # OSError de proposito: o cliente trata como "este endereco nao respondeu" e
+        # procura o servidor pelo anuncio na rede.
+        raise TimeoutError(
+            f"o outro PC aceitou a conexao mas nao respondeu em "
+            f"{PRAZO_DO_HANDSHAKE:.0f} s") from None
+    except Exception:
+        conn.fechar()
+        raise
 
+
+def _apresentar(conn: Conexao, segredo: str, info: dict) -> dict:
+    """O miolo do handshake do cliente. Devolve o hello do servidor."""
     nonce = conn._receber_bruto()
     if len(nonce) != 32:
-        conn.fechar()
         raise ErroProtocolo("nonce do servidor com tamanho inesperado")
 
     conn.enviar({"hmac": _assinar(segredo, nonce), **info})
     try:
         ola = conn.receber()
+    except TimeoutError:
+        raise  # silencio nao e' recusa: a chave nao tem culpa
     except (ErroProtocolo, ConnectionError, OSError):
-        conn.fechar()
         # O servidor fecha sem responder justamente quando a chave nao confere.
         raise ErroProtocolo(
             "o servidor recusou a conexao: a CHAVE deste PC provavelmente e' "
             "diferente da dele -- compare as duas e use a mesma nos dois"
         ) from None
     if not ola.get("ok"):
-        conn.fechar()
         raise ErroProtocolo("servidor recusou o handshake")
-    return conn, ola
+    conn._terminar_handshake()
+    return ola

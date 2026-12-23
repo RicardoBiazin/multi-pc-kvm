@@ -693,6 +693,16 @@ def deve_sair_por_troca(meu: str | None, entrada: str | None, continuo: bool,
     return not (continuo and not seguir_falhou)
 
 
+def tela_foi_para_o_winlogon(antes: str | None, agora: str | None) -> bool:
+    """A tela acabou de ir para o desktop seguro (bloqueio, UAC, Ctrl+Alt+Del)?
+
+    A protecao de tela (`Screen-saver`) nao conta: ela some no primeiro toque, e
+    devolver o comando ali tiraria o cursor do PC onde a pessoa estava.
+    """
+    return (agora is not None and agora.lower() == "winlogon"
+            and (antes is None or antes.lower() != "winlogon"))
+
+
 def rodar_agente(cfg: dict) -> int:
     """Sobe o motor e vigia o desktop de entrada. Devolve o codigo de saida.
 
@@ -770,9 +780,19 @@ def rodar_agente(cfg: dict) -> int:
     except Exception:
         m.comando_visto = None
     proxima_leitura = time.monotonic() + INTERVALO_DO_CONFIG
+    visto = meu
     try:
         while True:
             time.sleep(INTERVALO_DE_VIGIA)
+            if continuo:
+                entrada = sessao_win.desktop_de_entrada()
+                if tela_foi_para_o_winlogon(visto, entrada):
+                    try:
+                        m.tela_bloqueou(entrada)
+                    except Exception:
+                        log.warning("falha ao soltar o outro PC no bloqueio",
+                                    exc_info=True)
+                visto = entrada or visto
             if time.monotonic() >= proxima_leitura:
                 proxima_leitura = time.monotonic() + INTERVALO_DO_CONFIG
                 config_visto = _reler_audio(m, config_visto)

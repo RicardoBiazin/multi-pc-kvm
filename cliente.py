@@ -357,8 +357,11 @@ class Cliente:
             log.error("O SERVIDOR RECUSOU ESTE PC: %s", exc)
             espera = ESPERA_APOS_RECUSA
         except Exception as exc:
-            self.ultimo_erro = str(exc)
-            self._avisar_uma_vez(f"queda:{exc}", "conexao encerrada: %s", exc)
+            # Se fomos NOS que fechamos (envio que falhou, vigia), o erro daqui e' so'
+            # o `receber` acordado; a causa esta' no motivo do fecho.
+            causa = getattr(conn, "motivo_do_fecho", "") or str(exc)
+            self.ultimo_erro = causa
+            self._avisar_uma_vez(f"queda:{causa}", "conexao encerrada: %s", causa)
         finally:
             # Antes de tudo: se estavamos comandando, o input local esta'
             # bloqueado e sem a rede ele nunca mais seria liberado.
@@ -591,6 +594,7 @@ class ComandoLocal:
         self._liberado_em = 0.0
         self._pedido_em = 0.0
         self._engolidas: set[int] = set()
+        self._seguras = ew.Seguras()  # o que esta' apertado no OUTRO PC
         self._atalhos = pol.Atalhos(time.monotonic)
 
     def iniciar(self) -> None:
@@ -624,6 +628,8 @@ class ComandoLocal:
     def tratar(self, ev: dict) -> bool:
         """True = engolir o evento (estamos comandando outro PC)."""
         tipo = ev["t"]
+        if tipo in ("key", "btn") and not ev["down"]:
+            self._seguras.anotar(ev)
 
         if tipo == "key":
             if ev["down"] and self._e_panico(ev):
@@ -736,6 +742,26 @@ class ComandoLocal:
         self._encerrar()
         log.info("comando devolvido ao servidor (%s)", motivo)
 
+    def tela_bloqueou(self, desktop: str) -> None:
+        """A tela DESTE PC foi para o Winlogon enquanto ele comandava outro.
+
+        Espelho de `borda.Controle.tela_bloqueou`. Aqui nada e' injetado: isto roda
+        na thread do agente, e injetar poria ELA no desktop da tela de bloqueio.
+        """
+        self._engolidas.clear()
+        seguras = self._seguras.soltar()
+        if not self.comandando:
+            return
+        for _, ev in seguras:
+            self.cliente.enfileirar({"t": "in", "ev": ev})
+        self.cliente.enfileirar({"t": "largar"})
+        self.comandando = False
+        self._liberado_em = time.monotonic()
+        self._pedido_em = 0.0
+        log.info("comando devolvido ao servidor (a tela deste PC foi para %s)",
+                 desktop)
+        self.cliente.ao_mudar()
+
     def _encerrar(self) -> None:
         """Solta o bloqueio local. Nunca pode falhar: e' a saida de emergencia."""
         estava = self.comandando
@@ -786,4 +812,5 @@ class ComandoLocal:
         )
 
     def _mandar(self, ev: dict) -> None:
+        self._seguras.anotar(ev)
         self.cliente.enfileirar({"t": "in", "ev": ev})

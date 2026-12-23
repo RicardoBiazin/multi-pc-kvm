@@ -6,7 +6,7 @@ de configuração, o supervisor do início automático e o papel de servidor
 continuam em Python. Um agente Rust conversa com um servidor Python sem que ele
 perceba a diferença.
 
-**Estado: v0.5.2, papel CLIENTE (receber e injetar). Ainda não substitui nada**
+**Estado: v0.5.3, papel CLIENTE (receber e injetar). Ainda não substitui nada**
 — o `MultiPC-KVM.exe` não o usa. Nada aqui altera o programa que vai nos Releases.
 
 ## Por que

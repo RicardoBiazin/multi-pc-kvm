@@ -129,6 +129,10 @@ def diagnostico_de_partida(cfg: dict, log) -> None:
     # mostrar a chave: se estes 8 digitos diferem, o handshake vai falhar.
     log.info("chave (hash): %s", _desc.impressao_da_chave(cfg.get("chave", ""))
              or "NAO DEFINIDA")
+    if conf.chave_fraca(cfg.get("chave", "")):
+        log.warning("CHAVE FRACA: quem estiver na mesma rede pode adivinha-la, "
+                    "controlar estes PCs e ler o que se digita. Abra a janela, "
+                    "clique em Gerar e use a chave nova em todos os PCs")
     log.info("administrador: %s | placas de rede: %s",
              "sim" if diagnostico.elevado() else "NAO",
              diagnostico.resumo_das_placas())

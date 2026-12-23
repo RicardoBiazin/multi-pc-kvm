@@ -637,6 +637,36 @@ def acompanhar_desktop(forcar: bool = False) -> bool:
         return False
 
 
+class Seguras:
+    """Teclas e botoes que foram APERTADOS para outro PC e ainda nao subiram.
+
+    Quando a tela deste PC bloqueia, o teclado passa para o desktop Winlogon e o
+    hook daqui nao ve mais nada: o Win do Win+L desce no outro PC e nunca sobe la'.
+    Quem sabe o que ficou apertado e' so' quem mandou.
+    """
+
+    def __init__(self):
+        self._apertadas: dict[tuple, tuple[tuple, dict]] = {}
+
+    def anotar(self, ev: dict, destinos=()) -> None:
+        if ev["t"] not in ("key", "btn"):
+            return
+        qual = (ev["t"], ev.get("vk", ev.get("b")))
+        if ev["down"]:
+            self._apertadas[qual] = (tuple(destinos), dict(ev))
+        else:
+            self._apertadas.pop(qual, None)
+
+    def soltar(self) -> list[tuple[tuple, dict]]:
+        """[(destinos, evento de soltar)] do que falta, e esquece. Os modificadores
+        por ultimo: Win solto antes do L abriria o menu Iniciar do outro lado."""
+        itens = list(self._apertadas.values())
+        self._apertadas.clear()
+        modificadores = {vk for vk, _, _ in MODIFICADORES}
+        itens.sort(key=lambda i: i[1].get("vk") in modificadores)
+        return [(destinos, {**ev, "down": False}) for destinos, ev in itens]
+
+
 class Injetor:
     """Reproduz eventos recebidos da rede como se fossem input local."""
 

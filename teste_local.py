@@ -4422,9 +4422,11 @@ def teste_agente_continuo() -> None:
 
     class MotorFalso:
         voltas = 0
+        bloqueios: list = []
 
         def __init__(self, cfg): pass
         def iniciar(self, cfg): pass
+        def tela_bloqueou(self, desktop): MotorFalso.bloqueios.append(desktop)
         def parar(self): pass
 
         def ativo(self):
@@ -4445,6 +4447,7 @@ def teste_agente_continuo() -> None:
         try:
             codigo = servico.rodar_agente({})
             ligou = ew.SEGUIR_DESKTOP
+            bloqueios = list(MotorFalso.bloqueios)
         finally:
             bandeja.criar = criar
         MotorFalso.voltas = 0
@@ -4470,6 +4473,8 @@ def teste_agente_continuo() -> None:
     checar("nasceu no Default e o desktop virou Winlogon: continua (motor parou -> 1)",
            codigo == 1, str(codigo))
     checar("o agente continuo liga o acompanhamento do desktop", ligou)
+    checar("e avisa o motor da ida para o Winlogon, uma vez so'",
+           bloqueios == ["Winlogon"], str(bloqueios))
     checar("agente_continuo=false: sai pela troca de desktop",
            sai == sessao_win.SAIDA_TROCOU_DESKTOP, str(sai))
     checar("nasceu no Winlogon: NAO e' continuo (sai ao virar Default)",
@@ -5085,6 +5090,461 @@ def teste_desligar_hibernar_acordar() -> None:
                == {"porta": 1})
 
 
+def teste_handshake_com_prazo() -> None:
+    """Revisao de 22/12/2026: um servidor que aceitava o TCP e nao falava prendia o
+    cliente para sempre, e um envio pela metade embaralhava a conexao calado."""
+    import socket as so
+    import protocolo
+
+    print("handshake com prazo e envio pela metade")
+    prazo_real, envio_real = protocolo.PRAZO_DO_HANDSHAKE, protocolo.TIMEOUT_ENVIO_MS
+    protocolo.PRAZO_DO_HANDSHAKE = 0.6
+    protocolo.TIMEOUT_ENVIO_MS = 500
+    ouvinte = so.create_server(("127.0.0.1", 0))
+    porta = ouvinte.getsockname()[1]
+
+    def medir(f):
+        t0 = time.monotonic()
+        try:
+            f()
+            erro = None
+        except Exception as exc:
+            erro = exc
+        return erro, time.monotonic() - t0
+
+    def par():
+        """Duas `Conexao` com o handshake REAL feito."""
+        lado: dict = {}
+
+        def servidor():
+            s, _ = ouvinte.accept()
+            lado["s"] = protocolo.aceitar(s, "k", {"nome": "SRV"})[0]
+        t = threading.Thread(target=servidor, daemon=True)
+        t.start()
+        c = protocolo.conectar("127.0.0.1", porta, "k", {"nome": "esq"})[0]
+        t.join(5)
+        return lado["s"], c
+
+    try:
+        erro, gasto = medir(lambda: protocolo.conectar("127.0.0.1", porta, "k", {}))
+        checar("servidor que aceita e nao fala: o cliente desiste no prazo",
+               isinstance(erro, TimeoutError) and gasto < 1.5, f"{gasto:.1f}s {erro!r}")
+        checar("e e' OSError: o cliente vai procurar pelo anuncio na rede",
+               isinstance(erro, OSError) and "CHAVE" not in str(erro))
+        ouvinte.accept()[0].close()  # a conexao do caso acima
+
+        mudo = so.create_connection(("127.0.0.1", porta))
+        s, _ = ouvinte.accept()
+        erro, gasto = medir(lambda: protocolo.aceitar(s, "k", {}))
+        checar("quem conecta e nao se apresenta e' largado no prazo",
+               isinstance(erro, protocolo.ErroProtocolo) and gasto < 1.5, f"{gasto:.1f}s")
+        mudo.close()
+
+        # Pingar um byte de vez em quando nao pode esticar o prazo.
+        conta_gotas = so.create_connection(("127.0.0.1", porta))
+        s, _ = ouvinte.accept()
+
+        def pingar():
+            try:
+                for b in (b"\0", b"\0", b"\0") + (b"x",) * 20:
+                    conta_gotas.sendall(b)
+                    time.sleep(0.2)
+            except OSError:
+                pass
+        threading.Thread(target=pingar, daemon=True).start()
+        erro, gasto = medir(lambda: protocolo.aceitar(s, "k", {}))
+        checar("o prazo e' do handshake INTEIRO, nao de cada leitura",
+               erro is not None and gasto < 1.5, f"{gasto:.1f}s")
+        conta_gotas.close()
+
+        grande = so.create_connection(("127.0.0.1", porta))
+        s, _ = ouvinte.accept()
+        grande.sendall((20 * 1024 * 1024).to_bytes(4, "big"))
+        erro, gasto = medir(lambda: protocolo.aceitar(s, "k", {}))
+        checar("frame enorme antes de provar a chave e' recusado na hora",
+               erro is not None and gasto < 0.4, f"{gasto:.1f}s")
+        grande.close()
+
+        s, c = par()
+        threading.Timer(1.2, lambda: s.enviar({"t": "ping"})).start()
+        erro, gasto = medir(lambda: c.receber())
+        checar("depois do handshake, silencio maior que o prazo nao derruba",
+               erro is None and gasto > 1.0, f"{gasto:.1f}s {erro!r}")
+        s.fechar(); c.fechar()
+
+        # `s` nunca le': o buffer enche e o envio estoura o teto no meio do frame.
+        s, c = par()
+        bloco = {"d": "x" * (8 * 1024 * 1024)}
+        erro, gasto = medir(lambda: [c.enviar(bloco) for _ in range(4)])
+        checar("envio a quem nao le' estoura o teto", isinstance(erro, OSError),
+               f"{gasto:.1f}s {erro!r}")
+        checar("e a conexao e' fechada: o resto do frame embaralharia os seguintes",
+               c._fechada and "o envio falhou" in c.motivo_do_fecho, c.motivo_do_fecho)
+        s.fechar()
+    finally:
+        protocolo.PRAZO_DO_HANDSHAKE = prazo_real
+        protocolo.TIMEOUT_ENVIO_MS = envio_real
+        ouvinte.close()
+
+
+def teste_audio_religar() -> None:
+    """Revisao de 22/12/2026: o ESQ reconectava com som tocando e ficava mudo; na
+    queda seguinte, a thread que desligava o audio travava para sempre."""
+    import audio
+
+    print("audio: desligar e religar com som tocando")
+
+    class Cap:
+        taxa, canais = 48000, 2
+
+        def __init__(self, receber):
+            self.vivo = True
+
+            def roda():
+                while self.vivo:
+                    receber(b"\0" * 3840)
+                    time.sleep(0.005)
+            self.t = threading.Thread(target=roda, daemon=True)
+            self.t.start()
+
+        def parar(self):
+            time.sleep(0.02)
+            self.vivo = False
+            self.t.join()
+
+    alvo = [("127.0.0.1", 9)]
+    mudos = 0
+    for _ in range(10):
+        f = audio.Fonte("k", "eu", abrir_captura=Cap)
+        f.definir_destinos(alvo)
+        time.sleep(0.03)
+        f.definir_destinos([])
+        f.definir_destinos(alvo)
+        time.sleep(0.05)
+        antes = f.enviados
+        time.sleep(0.1)
+        mudos += f.enviados == antes
+        f.parar()
+    checar("religar com som tocando continua mandando", mudos == 0, f"{mudos}/10 mudos")
+
+    # Fila cheia e ninguem lendo: desligar nao pode esperar por espaco.
+    f = audio.Fonte("k", "eu", abrir_captura=Cap)
+    f.definir_destinos(alvo)
+    f._captura, viva = type("C", (), {"parar": lambda s: None})(), f._captura
+    viva.parar()
+    while not f._fila.full():
+        f._fila.put_nowait(b"\0" * 4)
+    t = threading.Thread(target=f.definir_destinos, args=([],), daemon=True)
+    t.start()
+    t.join(2)
+    checar("desligar com a fila cheia nao trava", not t.is_alive())
+
+    # Ligar e desligar de threads diferentes: vale o ultimo pedido.
+    f = audio.Fonte("k", "eu", abrir_captura=Cap)
+    ts = [threading.Thread(target=f.definir_destinos, args=(alvo if n % 2 else [],))
+          for n in range(12)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join(5)
+    checar("transicoes concorrentes: ligada se, e so' se, ha' destino",
+           not any(t.is_alive() for t in ts) and f.ativa() == bool(f._destinos))
+    f.parar()
+
+
+def teste_config_nao_se_perde() -> None:
+    """Revisao de 22/12/2026: com o config.json pela metade, mudar o volume gravava
+    so' o volume -- a chave e o layout sumiam."""
+    import json
+    import tempfile
+    import win32security as ws
+
+    print("config.json: gravacao inteira ou nenhuma")
+    reais = conf.caminho_config, conf._apos_gravar
+    with tempfile.TemporaryDirectory() as tmp:
+        arq = pathlib.Path(tmp) / "config.json"
+        conf.caminho_config = lambda: arq
+        conf._apos_gravar = lambda d: None
+        try:
+            inteiro = {"chave": "SEGREDO", "este_pc": "PC-esq", "pcs": [], "volume_audio": 5}
+            metade = json.dumps(inteiro, indent=2)[:30]
+            arq.write_text(metade, encoding="utf-8")
+            checar("config pela metade: gravar uma chave devolve False",
+                   conf.gravar_chave("volume_audio", 50) is False)
+            checar("e nao toca no arquivo", arq.read_text(encoding="utf-8") == metade)
+            arq.write_bytes(b'{"chave": "\xff\xfe"}')
+            checar("UTF-8 invalido: abre com o padrao, sem estourar",
+                   conf.carregar()["porta"] == conf.PORTA_PADRAO)
+
+            arq.unlink()
+            checar("sem arquivo: grava", conf.gravar_chave("volume_audio", 7) is True)
+            conf._escrever(arq, inteiro)
+            conf.gravar_chave("volume_audio", 50)
+            lido = json.loads(arq.read_text(encoding="utf-8"))
+            checar("gravar uma chave mantem o resto",
+                   lido == {**inteiro, "volume_audio": 50}, str(lido))
+
+            # Permissao propria (heranca cortada, so' este usuario): tem de seguir.
+            eu = ws.GetTokenInformation(
+                ws.OpenProcessToken(-1, 0x0008), ws.TokenUser)[0]
+            dacl = ws.ACL()
+            dacl.AddAccessAllowedAce(ws.ACL_REVISION, 0x1F01FF, eu)
+            ws.SetNamedSecurityInfo(
+                str(arq), ws.SE_FILE_OBJECT, ws.DACL_SECURITY_INFORMATION
+                | ws.PROTECTED_DACL_SECURITY_INFORMATION, None, None, dacl, None)
+            antes = conf.sids_com_acesso(arq)
+            conf.gravar_chave("volume_audio", 60)
+            sd = ws.GetFileSecurity(str(arq), ws.DACL_SECURITY_INFORMATION)
+            checar("a permissao do arquivo segue para o novo",
+                   conf.sids_com_acesso(arq) == antes and len(antes) == 1
+                   and bool(sd.GetSecurityDescriptorControl()[0] & ws.SE_DACL_PROTECTED),
+                   str(antes))
+
+            # Outro processo lendo o arquivo na hora da troca.
+            aberto = open(arq, encoding="utf-8")
+            threading.Timer(0.15, aberto.close).start()
+            conf.gravar_chave("volume_audio", 70)
+            checar("arquivo aberto por outro: espera e grava",
+                   json.loads(arq.read_text(encoding="utf-8"))["volume_audio"] == 70)
+            aberto = open(arq, encoding="utf-8")
+            try:
+                conf.gravar_chave("volume_audio", 80)
+            finally:
+                aberto.close()
+            checar("aberto o tempo todo: grava por cima, nao perde",
+                   json.loads(arq.read_text(encoding="utf-8"))["volume_audio"] == 80)
+            checar("nenhum .tmp fica para tras",
+                   [p.name for p in pathlib.Path(tmp).iterdir()] == ["config.json"],
+                   str(list(pathlib.Path(tmp).iterdir())))
+        finally:
+            conf.caminho_config, conf._apos_gravar = reais
+
+    for chave, fraca in (("", False), ("senha", True), ("20261222", True),
+                         ("abababababababababab", True), ("a1b2c3d4e5f6g7h", True),
+                         (conf.padrao()["chave"], False)):
+        checar(f"chave_fraca({chave[:12]!r}...) = {fraca}", conf.chave_fraca(chave) is fraca)
+
+
+def teste_arquivos_vazio_e_repetido() -> None:
+    """Revisao de 22/12/2026: um arquivo vazio cancelava a copia inteira, e dois de
+    mesmo nome chegavam com o mesmo conteudo."""
+    import tempfile
+
+    print("arquivos: vazio, nome repetido e nome perigoso")
+    real = arquivos.pasta_de_recebidos
+    with tempfile.TemporaryDirectory() as base:
+        raiz = pathlib.Path(base)
+        recebidos = raiz / "recebidos"
+        recebidos.mkdir()
+        arquivos.pasta_de_recebidos = lambda: recebidos
+        try:
+            for pasta, conteudo in (("d1", "UM"), ("d2", "DOIS")):
+                (raiz / pasta).mkdir()
+                (raiz / pasta / "n.txt").write_text(conteudo)
+            (raiz / "vazio.txt").write_bytes(b"")
+
+            def mandar(lista, ident="id1"):
+                r, saida = arquivos.Recepcao(), None
+                total = sum(p.stat().st_size for p in lista)
+                for m in arquivos.mensagens(lista, total, ident):
+                    saida = r.aplicar(m) or saida
+                return saida or []
+
+            chegou = mandar([raiz / "d1" / "n.txt", raiz / "vazio.txt"])
+            checar("arquivo vazio na selecao chega vazio, e o outro inteiro",
+                   [(p.name, p.read_text()) for p in chegou]
+                   == [("n.txt", "UM"), ("vazio.txt", "")], str(chegou))
+            chegou = mandar([raiz / "d1" / "n.txt", raiz / "d2" / "n.txt"], "id2")
+            checar("mesmo nome: cada um com o seu conteudo",
+                   [(p.name, p.read_text()) for p in chegou]
+                   == [("n.txt", "UM"), ("n (2).txt", "DOIS")], str(chegou))
+            chegou = mandar([raiz / "d1" / "n.txt"], r"..\..\fora")
+            checar("o id da transferencia nao escapa da pasta de recebidos",
+                   len(chegou) == 1 and chegou[0].parent.parent == recebidos, str(chegou))
+        finally:
+            arquivos.pasta_de_recebidos = real
+    n = arquivos._nome_seguro
+    checar("nomes neutralizados igual ao agente em Rust",
+           (n("a.txt:segredo"), n("NUL.txt"), n("com3"), n("COM0"), n("fim. . "),
+            n("C:\\x\\y.txt")) == ("a.txt_segredo", "_NUL.txt", "_com3", "COM0", "fim",
+                                   "y.txt"))
+    checar("'..' e vazio viram um nome gravavel",
+           n("..").startswith("arquivo-") and n("").startswith("arquivo-"))
+    checar("repetidos sem extensao e com outra caixa",
+           arquivos._nomes_unicos(["LEIAME", "leiame", ".env", ".env"])
+           == ["LEIAME", "leiame (2)", ".env", ".env (2)"],
+           str(arquivos._nomes_unicos(["LEIAME", "leiame", ".env", ".env"])))
+
+
+def teste_bloqueio_solta_o_outro_pc() -> None:
+    """Revisao de 22/12/2026: Win+L neste PC enquanto ele comandava o outro. O keyup
+    do Win vai para a tela de bloqueio e o hook nao o ve': ficava preso do outro lado,
+    e o cursor seguia la' depois de desbloquear."""
+    import servico
+
+    print("bloquear a tela comandando outro PC")
+    enviados: list = []
+    lo = lay.Layout([lay.PC("esq", "1", 0, 0), lay.PC("SRV", "2", 1, 0, True)])
+    mover, cursor = ew.mover_cursor, []
+    ew.mover_cursor = lambda *a: cursor.append(a)
+    try:
+        def novo():
+            enviados.clear()
+            c = borda.Controle(lo, "SRV", lambda d, m: enviados.append((d, m)))
+            c.conectados.add("esq")
+            return c
+
+        win = {"t": "key", "vk": 0x5B, "sc": 0x5B, "ext": True, "down": True}
+        l_ = {"t": "key", "vk": 0x4C, "sc": 0x26, "ext": False, "down": True}
+        a = {"t": "key", "vk": 0x41, "sc": 0x1E, "ext": False, "down": True}
+
+        c = novo()
+        c._pular_para(lo.por_nome("esq"))
+        c.tratar(a)
+        c.tratar({**a, "down": False})  # esta ja' subiu
+        c.tratar(win)
+        c.tratar(l_)
+        c.tratar({"t": "btn", "b": "left", "down": True, "pos": (1, 1)})
+        enviados.clear()
+        c.tela_bloqueou("Winlogon")
+        soltos = [(m["t"], m.get("vk", m.get("b"))) for d, m in enviados
+                  if d == "esq" and m.get("down") is False]
+        checar("o que estava apertado no outro PC sobe, o Win por ultimo",
+               soltos == [("key", 0x4C), ("btn", "left"), ("key", 0x5B)], str(soltos))
+        checar("depois o outro PC e' solto", enviados[-1] == ("esq", {"t": "soltar"}),
+               str(enviados[-1]))
+        checar("e o teclado volta a ser deste PC", not c.remoto)
+
+        c = novo()
+        c._engolidas.add(0x4C)
+        c.tela_bloqueou("Winlogon")
+        checar("sem comandar ninguem: nada e' enviado", enviados == [])
+        checar("e a tecla de atalho engolida nao come a proxima", not c._engolidas)
+
+        c = novo()
+        c.comandante = "esq"
+        c.alvo.entrar("esquerda", 0.5)
+        enviados.clear()
+        c.tela_bloqueou("Winlogon")
+        checar("comandado por outro PC: segue comandado (e' ele que digita a senha)",
+               c.comandante == "esq" and c.alvo.ativo and enviados == [])
+
+        c = novo()
+        c.alternar_multi()
+        c.tratar(win)
+        enviados.clear()
+        c.tela_bloqueou("Winlogon")
+        checar("modo varios PCs: solta a tecla em todos e desliga o modo",
+               not c.multi and enviados[0][1]["down"] is False
+               and enviados[-1] == ("esq", {"t": "soltar"}), str(enviados))
+
+        # O espelho: um CLIENTE comandando quando a tela dele bloqueia.
+        injetado: list = []
+        enviados_cli: list = []
+        cli = cliente_falso(enviados_cli, injetado)
+        cli.comando.comandando = True
+        cli.comando.tratar(win)
+        enviados_cli.clear()
+        cli.comando.tela_bloqueou("Winlogon")
+        checar("cliente: solta a tecla e so' depois devolve o comando",
+               [m["t"] for m in enviados_cli] == ["in", "largar"]
+               and enviados_cli[0]["ev"]["down"] is False
+               and not cli.comando.comandando, str(enviados_cli))
+        checar("cliente: nada e' injetado pela thread do agente", injetado == [])
+    finally:
+        ew.mover_cursor = mover
+
+    f = servico.tela_foi_para_o_winlogon
+    checar("so' a IDA para o Winlogon conta",
+           f("Default", "Winlogon") and not f("Winlogon", "Winlogon")
+           and not f("Winlogon", "Default") and not f("Default", None)
+           and not f("Default", "Screen-saver"))
+
+
+def teste_audio_vai_para_o_ip_real() -> None:
+    """Revisao de 22/12/2026: o som do ESQ para o DIR ia para o IP do layout, que o
+    DHCP ja' tinha trocado."""
+    import audio
+    import servidor as srvmod
+
+    print("audio: o destino e' o IP pelo qual a fonte chegou")
+
+    class Conn:
+        def __init__(self, ip):
+            self.msgs = []
+            self.sock = type("S", (), {"getsockname": lambda s: (ip, 24810)})()
+
+        def enviar(self, m):
+            self.msgs.append(m)
+
+    srv = object.__new__(srvmod.Servidor)
+    srv.eu = "DIR"
+    srv.layout = lay.Layout([lay.PC("DIR", "192.168.0.25", 2, 1, True),
+                             lay.PC("ESQ", "192.168.0.6", 1, 1)])
+    srv.audio = type("A", (), {"enviar_para": lambda s, d: None})()
+    srv.audio_pedidos, srv._audio_enviado = {"DIR": {"ESQ"}}, {}
+    srv.ips_clientes = {"ESQ": "192.168.0.6"}
+    srv._lock = threading.Lock()
+    for real, esperado in (("192.168.0.2", "192.168.0.2"), ("127.0.0.1", "192.168.0.25")):
+        conn = Conn(real)
+        srv.clientes = {"ESQ": conn}
+        srv._audio_enviado = {}
+        srv._refazer_audio()
+        checar(f"conectado em {real}: manda para {esperado}",
+               conn.msgs == [{"t": "audio_envia", "destinos": [[esperado, audio.PORTA]]}],
+               str(conn.msgs))
+
+
+def teste_clipboard_insiste() -> None:
+    """Revisao de 22/12/2026: a copia que chegava com o clipboard ocupado se perdia, e
+    copiar a mesma coisa aqui era ignorado."""
+    print("clipboard: a copia que chegou e nao entrou e' tentada de novo")
+    real, falhar, gravados = cw.escrever, [2], []
+
+    def escrever(msg):
+        if falhar[0] > 0:
+            falhar[0] -= 1
+            raise OSError("nao foi possivel abrir a area de transferencia")
+        gravados.append(msg["dados"])
+
+    def texto(t):
+        return {"t": "clip", "fmt": "texto", "dados": t}
+
+    nivel = cw.log.level
+    cw.log.setLevel(logging.CRITICAL)
+    cw.escrever = escrever
+    try:
+        s = cw.Sincronizador(lambda m: None, threading.Event())
+        s._ultima = "antes"
+        s.aplicar(texto("um"))
+        checar("falhou: a impressao volta ao que era", s._ultima == "antes" and gravados == [])
+        with s._lock:
+            s._insistir()  # falha de novo
+            s._insistir()  # agora entra
+            s._insistir()  # nada a fazer
+        checar("entra numa nova tentativa, uma vez so'", gravados == ["um"], str(gravados))
+        checar("e nao volta para o outro PC (eco)",
+               s._ultima == cw.impressao(texto("um")) and s._a_gravar is None)
+
+        falhar[0] = 1
+        s.aplicar(texto("velha"))
+        s.aplicar(texto("nova"))
+        with s._lock:
+            s._insistir()
+        checar("copia mais nova descarta a que esperava", gravados == ["um", "nova"],
+               str(gravados))
+
+        falhar[0] = 10 ** 6
+        s.aplicar(texto("nunca"))
+        with s._lock:
+            for _ in range(cw.TENTATIVAS_DE_GRAVACAO):
+                s._insistir()
+        checar("desiste depois do teto", s._a_gravar is None)
+    finally:
+        cw.escrever = real
+        cw.log.setLevel(nivel)
+
+
 def teste_supervisor_morre_com_o_pai() -> None:
     """Parar a tarefa tem de parar o programa.
 
@@ -5198,6 +5658,13 @@ def main() -> int:
     teste_firewall_do_agente_rust()
     teste_reconexao_rapida()
     teste_agente_continuo()
+    teste_handshake_com_prazo()
+    teste_audio_religar()
+    teste_config_nao_se_perde()
+    teste_arquivos_vazio_e_repetido()
+    teste_bloqueio_solta_o_outro_pc()
+    teste_audio_vai_para_o_ip_real()
+    teste_clipboard_insiste()
     teste_sair_da_bandeja_para_de_verdade()
     teste_supervisor_morre_com_o_pai()
     teste_desligar_hibernar_acordar()

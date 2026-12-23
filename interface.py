@@ -200,6 +200,13 @@ class Janela(tk.Tk):
                    command=self._gerar_chave).grid(row=0, column=2, padx=4)
         ttk.Button(chave, text="Copiar", width=7,
                    command=self._copiar_chave).grid(row=0, column=3)
+        self.rotulo_chave_fraca = ttk.Label(
+            chave, foreground="#c0392b",
+            text="Chave fraca: qualquer um na rede pode adivinhar. Clique em Gerar.")
+        self.rotulo_chave_fraca.grid(row=1, column=0, columnspan=4, sticky="w",
+                                     padx=(8, 4))
+        self.rotulo_chave_fraca.grid_remove()
+        self.var_chave.trace_add("write", lambda *_: self._avaliar_chave())
 
         # -- lista de PCs
         esquerda = ttk.LabelFrame(self, text=" PCs ")
@@ -1342,6 +1349,13 @@ class Janela(tk.Tk):
 
     # -- chave, opcoes, gravacao -------------------------------------------
 
+    def _avaliar_chave(self) -> None:
+        """Mostra (ou esconde) o aviso de chave facil de adivinhar."""
+        if conf.chave_fraca(self.var_chave.get()):
+            self.rotulo_chave_fraca.grid()
+        else:
+            self.rotulo_chave_fraca.grid_remove()
+
     def _gerar_chave(self) -> None:
         import secrets
         self.var_chave.set(secrets.token_urlsafe(32))
@@ -1430,6 +1444,12 @@ class Janela(tk.Tk):
             messagebox.showwarning(
                 conf.APP, "Gravado, mas ainda falta:\n\n- "
                             + "\n- ".join(problemas))
+        elif conf.chave_fraca(self.cfg["chave"]):
+            messagebox.showwarning(
+                conf.APP, "Gravado, mas a CHAVE e' fraca.\n\nQuem estiver na mesma "
+                            "rede pode adivinha-la, controlar o teclado e o mouse "
+                            "destes PCs e ler o que voce digita.\n\nClique em Gerar "
+                            "e use a chave nova em todos os PCs.")
         else:
             self._avisar(f"gravado em {conf.caminho_config()}")
 

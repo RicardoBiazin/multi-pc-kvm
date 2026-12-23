@@ -9,13 +9,17 @@ mesma configuracao pronta para o outro PC num pendrive.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import pathlib
 import secrets
 import socket
 import sys
+import threading
 import time
 import uuid
+
+log = logging.getLogger("config")
 
 # Nome de EXIBICAO: janela, bandeja, rodape, relatorio, regra de firewall.
 APP = "Multi PC - KVM"
@@ -30,7 +34,7 @@ APP_ARQUIVO = "MultiPC-KVM"
 APP_ANTIGO = "2pc_1Kit"
 # Fonte unica da versao: janela, log, relatorio e o anuncio na rede leem daqui.
 # O `empacotar.py` tambem gera o versao.txt do executavel a partir dela.
-VERSAO = "2.10.0"
+VERSAO = "2.10.1"
 AUTOR = "Ricardo Biazin"
 LINKEDIN = "https://www.linkedin.com/in/ricardo-biazin/"
 
@@ -239,6 +243,20 @@ def padrao() -> dict:
     }
 
 
+# A chave que o botao Gerar cria tem 43 caracteres sorteados. Abaixo disto aqui, e'
+# palavra, data ou sequencia -- e o anuncio na rede leva um pedaco do hash dela, que
+# da' para comparar com uma lista de senhas sem tocar em nenhum dos PCs.
+TAMANHO_MINIMO_DA_CHAVE = 16
+LETRAS_DIFERENTES_NA_CHAVE = 8
+
+
+def chave_fraca(chave: str) -> bool:
+    """A chave da' para adivinhar? Vazia nao conta: isso ja' e' outro aviso."""
+    chave = (chave or "").strip()
+    return bool(chave) and (len(chave) < TAMANHO_MINIMO_DA_CHAVE
+                            or len(set(chave)) < LETRAS_DIFERENTES_NA_CHAVE)
+
+
 def ip_local() -> str:
     """IP a sugerir para esta maquina.
 
@@ -259,14 +277,81 @@ def _apos_gravar(destino: pathlib.Path) -> None:
         pass  # proteger e' reforco; nunca pode impedir de gravar
 
 
+def _copiar_permissao(de: pathlib.Path, para: pathlib.Path) -> None:
+    """Da' a `para` a mesma DACL de `de` (inclusive a heranca cortada)."""
+    import win32security as ws
+    sd = ws.GetFileSecurity(str(de), ws.DACL_SECURITY_INFORMATION)
+    controle, _ = sd.GetSecurityDescriptorControl()
+    partes = ws.DACL_SECURITY_INFORMATION | (
+        ws.PROTECTED_DACL_SECURITY_INFORMATION if controle & ws.SE_DACL_PROTECTED
+        else ws.UNPROTECTED_DACL_SECURITY_INFORMATION)
+    ws.SetNamedSecurityInfo(str(para), ws.SE_FILE_OBJECT, partes, None, None,
+                            sd.GetSecurityDescriptorDacl(), None)
+
+
+TENTATIVAS_DE_TROCA = 10       # o outro processo pode estar lendo o arquivo agora
+ESPERA_ENTRE_TROCAS = 0.05     # s
+
+
+def _escrever(destino: pathlib.Path, dados: dict) -> None:
+    """Grava o config INTEIRO de uma vez: num arquivo ao lado, e troca no fim.
+
+    Escrever por cima deixava, se o PC caisse no meio, um JSON pela metade -- e
+    com ele a chave e o layout. A permissao do arquivo antigo passa para o novo
+    ANTES de o conteudo (a chave) entrar nele.
+    """
+    texto = json.dumps(dados, indent=2, ensure_ascii=False)
+    destino.parent.mkdir(parents=True, exist_ok=True)
+    novo = destino.with_name(
+        f"{destino.name}.{os.getpid()}-{threading.get_ident()}.tmp")
+    try:
+        with open(novo, "x", encoding="utf-8"):
+            pass
+        if destino.exists():
+            _copiar_permissao(destino, novo)
+        with open(novo, "w", encoding="utf-8") as f:
+            f.write(texto)
+            f.flush()
+            os.fsync(f.fileno())
+        for n in range(TENTATIVAS_DE_TROCA):
+            try:
+                os.replace(novo, destino)
+                return
+            except PermissionError:
+                if n == TENTATIVAS_DE_TROCA - 1:
+                    raise
+                time.sleep(ESPERA_ENTRE_TROCAS)
+    except Exception:
+        # Pasta que nao aceita arquivo novo, permissao que nao da' para copiar:
+        # grava por cima, como sempre foi. Nao gravar seria pior.
+        log.debug("troca do config.json falhou; gravando por cima", exc_info=True)
+        destino.write_text(texto, encoding="utf-8")
+    finally:
+        try:
+            novo.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _ler(caminho: pathlib.Path, tentativas: int = 1) -> dict | None:
+    """O config gravado; {} se nao ha' arquivo; None se ha' e nao deu para ler."""
+    for n in range(tentativas):
+        try:
+            lido = json.loads(caminho.read_text(encoding="utf-8"))
+            return lido if isinstance(lido, dict) else None
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError):  # ValueError: JSON ou UTF-8 invalido
+            if n < tentativas - 1:
+                time.sleep(0.1)
+    return None
+
+
 def carregar() -> dict:
     caminho = caminho_config()
     cfg = padrao()
-    if caminho.exists():
-        try:
-            cfg.update(json.loads(caminho.read_text(encoding="utf-8")))
-        except (OSError, json.JSONDecodeError):
-            pass  # config corrompido: segue com o padrao, o usuario reconfigura
+    # Config corrompido (None): segue com o padrao, o usuario reconfigura.
+    cfg.update(_ler(caminho) or {})
     cfg.setdefault("capturar", True)
     return cfg
 
@@ -289,32 +374,33 @@ def _com_macs_do_arquivo(gravavel: dict, caminho: pathlib.Path) -> dict:
 
 def salvar(cfg: dict) -> pathlib.Path:
     caminho = caminho_config()
-    caminho.parent.mkdir(parents=True, exist_ok=True)
     gravavel = _com_macs_do_arquivo(
         {k: v for k, v in cfg.items() if k != "capturar"}, caminho)
-    caminho.write_text(json.dumps(gravavel, indent=2, ensure_ascii=False),
-                       encoding="utf-8")
+    _escrever(caminho, gravavel)
     _apos_gravar(caminho)
     return caminho
 
 
-def gravar_chave(chave: str, valor) -> None:
+def gravar_chave(chave: str, valor) -> bool:
     """Muda UMA chave do config.json em uso, sem tocar no resto.
 
     Para o que a tela grava na hora (o que ouvir, o volume): salvar o config
     inteiro levaria junto edicoes ainda pela metade. O agente do inicio
     automatico, noutro processo, le' estas chaves do mesmo arquivo.
+
+    Arquivo que existe e nao da' para ler NAO e' tocado (devolve False): gravar so'
+    esta chave apagaria a chave compartilhada e o layout.
     """
     caminho = caminho_config()
-    try:
-        atual = json.loads(caminho.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        atual = {}
+    atual = _ler(caminho, tentativas=4)
+    if atual is None:
+        log.warning("nao gravei '%s': o config.json existe mas nao consegui le'-lo, "
+                    "e gravar por cima apagaria o resto (%s)", chave, caminho)
+        return False
     atual[chave] = valor
-    caminho.parent.mkdir(parents=True, exist_ok=True)
-    caminho.write_text(json.dumps(atual, indent=2, ensure_ascii=False),
-                       encoding="utf-8")
+    _escrever(caminho, atual)
     _apos_gravar(caminho)
+    return True
 
 
 # Pedidos que a janela faz ao agente (outro processo) pelo config.json: so' estes,
@@ -370,8 +456,7 @@ def gravar_ao_lado_do_executavel(cfg: dict) -> pathlib.Path:
     destino = pasta_do_executavel() / "config.json"
     gravavel = _com_macs_do_arquivo(
         {k: v for k, v in cfg.items() if k != "capturar"}, destino)
-    destino.write_text(json.dumps(gravavel, indent=2, ensure_ascii=False),
-                       encoding="utf-8")
+    _escrever(destino, gravavel)
     _apos_gravar(destino)
     return destino
 

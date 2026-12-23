@@ -237,6 +237,13 @@ class Fonte:
         self._destinos: list[tuple[str, int]] = []
         self._lock = threading.Lock()
         self._captura = None
+        # Ligar e desligar vem de threads diferentes do servidor (quem recebe o
+        # cliente, o watchdog): uma transicao de cada vez.
+        self._transicao = threading.Lock()
+        # Uma fila POR captura, criada em `_ligar`. Com uma fila so', o `None` que
+        # encerra a thread de envio podia sobrar nela e matar a thread da captura
+        # SEGUINTE: o som ficava mudo ao reconectar, a fila enchia e o proximo
+        # desligar travava em `put(None)` -- as vezes na thread do watchdog.
         self._fila: queue.Queue = queue.Queue(maxsize=64)
         self._thread: threading.Thread | None = None
         self._id = b""
@@ -247,33 +254,38 @@ class Fonte:
     def definir_destinos(self, destinos) -> None:
         """Quem esta' ouvindo agora. Lista vazia para a captura."""
         destinos = [(str(ip), int(porta)) for ip, porta in destinos]
-        with self._lock:
-            self._destinos = destinos
-        if destinos:
-            self._ligar()
-        else:
-            self._desligar()
+        with self._transicao:
+            with self._lock:
+                self._destinos = destinos
+            if destinos:
+                self._ligar()
+            else:
+                self._desligar()
 
     def ativa(self) -> bool:
         return self._captura is not None
 
     def parar(self) -> None:
-        self._desligar()
+        with self._transicao:
+            self._desligar()
 
     def _ligar(self) -> None:
         with self._lock:
             if self._captura is not None:
                 return
+            fila: queue.Queue = queue.Queue(maxsize=64)
             try:
-                self._captura = self._abrir(self._receber)
+                self._captura = self._abrir(lambda dados: self._receber(fila, dados))
             except Exception as exc:
                 log.warning("nao consegui capturar o audio deste PC: %s", exc)
                 self._captura = None
                 return
+            self._fila = fila
             self._id = os.urandom(4)
             self._seq = 0
             self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            self._thread = threading.Thread(target=self._enviar, args=(self._captura,),
+            self._thread = threading.Thread(target=self._enviar,
+                                            args=(self._captura, fila),
                                             name="audio-tx", daemon=True)
             self._thread.start()
         log.info("audio: enviando o som deste PC (%d Hz, %d canais) para %s",
@@ -287,23 +299,27 @@ class Fonte:
         if captura is None:
             return
         captura.parar()
-        self._fila.put(None)  # acorda a thread de envio
+        try:
+            self._fila.put_nowait(None)  # acorda a thread de envio
+        except queue.Full:
+            pass  # ha' o que ler: ela acorda sozinha e ve que a captura acabou
         if sock is not None:
             sock.close()
         log.info("audio: parei de enviar o som deste PC")
 
-    def _receber(self, dados: bytes) -> None:
+    @staticmethod
+    def _receber(fila: queue.Queue, dados: bytes) -> None:
         """Roda na thread do WASAPI: so' enfileira, nunca bloqueia."""
         try:
-            self._fila.put_nowait(dados)
+            fila.put_nowait(dados)
         except queue.Full:
             pass  # preferivel um buraco a atrasar tudo
 
-    def _enviar(self, captura) -> None:
+    def _enviar(self, captura, fila: queue.Queue) -> None:
         quadro = captura.canais * 2
         passo = (PCM_POR_PACOTE // quadro) * quadro
         while True:
-            dados = self._fila.get()
+            dados = fila.get()
             if dados is None or self._captura is not captura:
                 return
             for i in range(0, len(dados), passo):

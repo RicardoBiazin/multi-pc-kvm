@@ -59,6 +59,16 @@ def dns_reverso_confere(ip: str, nome: str, resolver=socket.gethostbyaddr,
     aceitos = {nome.strip().lower(), host.split(".")[0].strip().lower()} - {""}
     return "confere" if rotulo in aceitos else "diferente"
 
+
+def ip_local_da_conexao(sock) -> str:
+    """O IP DESTE PC pelo qual o outro lado chegou; "" se nao serve para a rede."""
+    try:
+        aqui = sock.getsockname()[0]
+    except (OSError, AttributeError):  # fechada, ou sem socket (testes)
+        return ""
+    return "" if not aqui or aqui.startswith("127.") or ":" in aqui else aqui
+
+
 def layout_para_cliente(pcs: list[dict], eu: str, sock) -> list[dict]:
     """O layout que vai para o cliente, com o IP do servidor que FUNCIONOU.
 
@@ -67,11 +77,8 @@ def layout_para_cliente(pcs: list[dict], eu: str, sock) -> list[dict]:
     (tela de bloqueio, senha) ate' o farol dizer o endereco certo. O endereco
     local do proprio socket e' justamente o IP pelo qual o cliente chegou.
     """
-    try:
-        aqui = sock.getsockname()[0]
-    except OSError:
-        return pcs
-    if not aqui or aqui.startswith("127.") or ":" in aqui:
+    aqui = ip_local_da_conexao(sock)
+    if not aqui:
         return pcs
     return [{**p, "ip": aqui} if p.get("nome") == eu and p.get("ip") != aqui else p
             for p in pcs]
@@ -393,9 +400,16 @@ class Servidor:
             self.audio_pedidos[self.eu] = fontes
         self._refazer_audio()
 
-    def _ip_de(self, nome: str) -> str:
-        """IP pelo qual os outros PCs alcancam `nome`."""
+    def _ip_de(self, nome: str, fonte=None) -> str:
+        """IP pelo qual a `fonte` (a conexao dela) alcanca `nome`.
+
+        Para ESTE PC vale o endereco em que a fonte ja' esta' conectada: o do layout
+        envelhece (DHCP), e o som ia para um IP que nao existia mais.
+        """
         if nome == self.eu:
+            real = ip_local_da_conexao(getattr(fonte, "sock", None))
+            if real:
+                return real
             pc = self.layout.por_nome(self.eu)
             return pc.ip if pc is not None else ""
         return self.ips_clientes.get(nome, "")
@@ -407,10 +421,10 @@ class Servidor:
             conectados = dict(self.clientes)
         for pc in self.layout.pcs:
             fonte = pc.nome
-            destinos = sorted(
-                [self._ip_de(o), audio.PORTA] for o, f in pedidos.items()
-                if fonte in f and o != fonte and self._ip_de(o))
             conn = conectados.get(fonte)
+            ips = [self._ip_de(o, conn) for o, f in pedidos.items()
+                   if fonte in f and o != fonte]
+            destinos = sorted([ip, audio.PORTA] for ip in ips if ip)
             if fonte != self.eu and conn is None:
                 self._audio_enviado.pop(fonte, None)  # volta a falar quando entrar
                 continue
@@ -730,7 +744,9 @@ class Servidor:
             try:
                 conn.enviar(msg)
             except Exception:
-                log.debug("falha ao enviar clipboard para '%s'", nome)
+                # `Conexao` ja' se fechou sozinha: um frame pela metade embaralharia
+                # os seguintes. A thread que recebe deste cliente limpa o resto.
+                log.debug("falha ao enviar '%s' para '%s'", msg.get("t"), nome)
 
     def _enviar(self) -> None:
         while not self.parar.is_set():

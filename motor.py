@@ -204,6 +204,16 @@ class Motor:
         self.papel.executar_acao(nome)
         return True
 
+    def tela_bloqueou(self, desktop: str) -> None:
+        """O agente continuo viu a tela deste PC ir para `desktop` (Winlogon): o
+        teclado daqui passou para la'. Quem estava comandando outro PC solta."""
+        papel = self.papel
+        if papel is None or not self.ativo():
+            return
+        quem = getattr(papel, "controle", None) or getattr(papel, "comando", None)
+        if quem is not None:
+            quem.tela_bloqueou(desktop)
+
     def volume(self, valor: float) -> None:
         self.cfg["volume_audio"] = int(round(valor * 100))
         if self.papel is not None:

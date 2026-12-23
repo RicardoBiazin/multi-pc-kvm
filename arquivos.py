@@ -26,6 +26,7 @@ from __future__ import annotations
 import base64
 import logging
 import pathlib
+import re
 import shutil
 import struct
 import time
@@ -244,6 +245,7 @@ class Recepcao:
         self.id: str | None = None
         self.destino: pathlib.Path | None = None
         self.itens: list[dict] = []
+        self.nomes: list[str] = []
         self.total = 0
         self.recebido = 0
         self._aberto = None
@@ -274,13 +276,16 @@ class Recepcao:
                 self.descartar("comecou outra antes de esta terminar")
             self.id = identificador
             self.itens = msg.get("itens", [])
+            self.nomes = _nomes_unicos([str(i.get("nome", "")) for i in self.itens])
             self.total = msg.get("total", 0)
             self.recebido = 0
             self._indice = -1
             # O nome da pasta e' o identificador para duas colagens seguidas nao
             # se misturarem, e para o caminho no clipboard mudar -- se fosse
             # sempre o mesmo, o Explorer poderia mostrar o arquivo anterior.
-            self.destino = pasta_de_recebidos() / str(identificador)
+            # Passa pelo mesmo filtro dos nomes: ele tambem chega pela rede, e
+            # `descartar` apaga esta pasta inteira.
+            self.destino = pasta_de_recebidos() / _nome_seguro(str(identificador))
             self.destino.mkdir(parents=True, exist_ok=True)
             return None
 
@@ -298,7 +303,7 @@ class Recepcao:
                 if not 0 <= indice < len(self.itens):
                     self.descartar("bloco de um arquivo que nao foi anunciado")
                     return None
-                nome = _nome_seguro(self.itens[indice]["nome"])
+                nome = self.nomes[indice]
                 try:
                     self._aberto = open(self.destino / nome, "wb")
                 except OSError as erro:
@@ -315,7 +320,17 @@ class Recepcao:
 
         if etapa == "fim":
             self._fechar()
-            caminhos = [self.destino / _nome_seguro(i["nome"]) for i in self.itens]
+            caminhos = [self.destino / nome for nome in self.nomes]
+            # Arquivo VAZIO nao tem bloco nenhum: sem isto ele nunca era criado, e
+            # um so' na selecao descartava a copia inteira.
+            for caminho, item in zip(caminhos, self.itens):
+                if item.get("tam") == 0 and not caminho.exists():
+                    try:
+                        caminho.touch()
+                    except OSError as erro:
+                        self.descartar(f"nao consegui gravar '{caminho.name}': "
+                                       f"{erro.strerror}")
+                        return None
             faltando = [c.name for c in caminhos if not c.is_file()]
             if faltando:
                 self.descartar(f"faltou chegar '{faltando[0]}'")
@@ -335,5 +350,39 @@ def _nome_seguro(nome: str) -> str:
     gravaria fora da pasta de recebidos -- e a conexao ser cifrada e autenticada
     nao muda isso: protege contra estranho, nao contra bug do outro lado.
     """
-    limpo = pathlib.PurePath(nome.replace("\\", "/")).name
-    return limpo or f"arquivo-{int(time.time())}"
+    limpo = nome.replace("\\", "/").rsplit("/", 1)[-1]
+    # `:` abriria um fluxo alternativo do NTFS; os outros o Windows recusa.
+    limpo = "".join("_" if c in '<>:"|?*' or ord(c) < 32 else c for c in limpo)
+    limpo = limpo.rstrip(". ")  # o Windows os descarta, e ".." some aqui
+    if not limpo:
+        return f"arquivo-{int(time.time())}"
+    if _DISPOSITIVO.fullmatch(limpo.split(".")[0]):
+        return "_" + limpo
+    return limpo
+
+
+# Nomes que o Windows trata como aparelho, com qualquer extensao.
+_DISPOSITIVO = re.compile(r"CON|PRN|AUX|NUL|(COM|LPT)[1-9]", re.IGNORECASE)
+
+
+def _nomes_unicos(nomes: list[str]) -> list[str]:
+    """Nomes seguros e distintos: `a.txt`, `a (2).txt`...
+
+    A selecao pode juntar arquivos de mesmo nome de pastas diferentes (resultado de
+    uma busca). Iguais, o segundo sobrescrevia o primeiro e os dois chegavam com o
+    mesmo conteudo. Mesma regra do agente em Rust (rust/src/arquivos.rs).
+    """
+    usados: set[str] = set()
+    saida = []
+    for nome in nomes:
+        base = _nome_seguro(nome)
+        inicio, ponto, extensao = base.rpartition(".")
+        if not inicio:
+            inicio, ponto, extensao = base, "", ""
+        candidato, n = base, 2
+        while candidato.lower() in usados:
+            candidato = f"{inicio} ({n}){ponto}{extensao}"
+            n += 1
+        usados.add(candidato.lower())
+        saida.append(candidato)
+    return saida

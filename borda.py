@@ -94,6 +94,7 @@ class Controle:
         self._andado_da_retomada = 0
         self._liberado_em = 0.0
         self._engolidas: set[int] = set()
+        self._seguras = ew.Seguras()  # o que esta' apertado no OUTRO PC
         # Quando a troca pode acontecer (ver politica.py). O servidor troca por
         # `atualizar` a partir do config e do que o usuario muda na tela.
         self.politica = pol.Politica()
@@ -212,6 +213,25 @@ class Controle:
         ew.mover_cursor(*self.ancora)
         log.debug("cursor -> %s (%s)", self.eu, motivo)
         self._anunciar_troca(anterior, self.eu)
+
+    def tela_bloqueou(self, desktop: str) -> None:
+        """A tela DESTE PC foi para o Winlogon (Win+L, UAC, Ctrl+Alt+Del).
+
+        O teclado e o mouse daqui agora digitam la', e o hook nao os ve. Ate' a
+        v2.9 o agente reiniciava e tudo voltava ao zero; o agente continuo
+        (v2.10.0) ficava com o cursor no outro PC e o Win preso nele.
+
+        Se quem comanda e' OUTRO PC, nada muda: e' ele quem digita a senha aqui.
+        """
+        self._engolidas.clear()  # o keyup delas tambem nao vem mais
+        for destinos, ev in self._seguras.soltar():
+            for nome in destinos:
+                self.enfileirar(nome, ev)
+        if self.comandante != self.eu or not (self.remoto or self.multi):
+            return
+        log.info("a tela deste PC foi para %s: teclado e mouse de volta a '%s'",
+                 desktop, self.eu)
+        self.largar(f"a tela deste PC foi para {desktop}")
 
     # -- de quem e' o teclado e o mouse -------------------------------------
 
@@ -457,6 +477,8 @@ class Controle:
     def tratar(self, ev: dict) -> bool:
         """True = engolir o evento (estamos controlando outro PC)."""
         tipo = ev["t"]
+        if tipo in ("key", "btn") and not ev["down"]:
+            self._seguras.anotar(ev)
 
         if tipo == "key":
             if ev["down"] and self._e_panico(ev):
@@ -495,7 +517,9 @@ class Controle:
             # engolido) e os outros ganham uma copia.
             if tipo in ("key", "btn", "whl"):
                 self.contar(self.eu, ev)
-                for nome in list(self.conectados):
+                destinos = list(self.conectados)
+                self._seguras.anotar(ev, destinos)
+                for nome in destinos:
                     self.enfileirar(nome, ev)
             return False
 
@@ -504,6 +528,7 @@ class Controle:
                 self.contar(self.eu, ev)
                 return False
             self.contar(self.atual, ev)
+            self._seguras.anotar(ev, (self.atual,))
             self.enfileirar(self.atual, ev)
             return True
 
@@ -520,6 +545,7 @@ class Controle:
             self.contar(self.eu, ev)
             return False
         self.contar(self.atual, ev)
+        self._seguras.anotar(ev, (self.atual,))
         self.enfileirar(self.atual, ev)
         return True
 

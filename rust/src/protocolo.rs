@@ -16,7 +16,7 @@ use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use fernet::Fernet;
 use hmac::{Hmac, KeyInit, Mac};
@@ -32,6 +32,14 @@ pub const TIMEOUT_ENVIO: Duration = Duration::from_millis(2000);
 /// Teto para abrir a conexao TCP. Com o outro PC fora do ar o SYN fica sem resposta:
 /// eram 10 s por tentativa, e a espera de 0,5 s entre tentativas nunca valia.
 pub const TEMPO_PARA_ABRIR: Duration = Duration::from_secs(2);
+/// O teto de envio vale por chamada: em pedacos, estourar quer dizer que NADA passou
+/// em 2 s, e nao que um bloco de arquivo demorou num Wi-Fi lento.
+const PEDACO_DE_ENVIO: usize = 64 * 1024;
+/// Teto do handshake INTEIRO. Quem aceita o TCP e nao fala prendia o agente para
+/// sempre: o vigia da conexao so' existe depois do handshake.
+pub const PRAZO_DO_HANDSHAKE: Duration = Duration::from_secs(5);
+/// Antes de provar a chave, ninguem precisa de um frame maior que isto.
+const TETO_NO_HANDSHAKE: usize = 64 * 1024;
 /// Cadencia com que um `receber` pendurado olha se a conexao foi fechada.
 ///
 /// MEDIDO (01/12/2026, Windows 11): `shutdown(Both)` de OUTRA thread NAO acorda
@@ -105,6 +113,8 @@ pub struct Conexao {
     lock_envio: Mutex<()>,
     fechada: AtomicBool,
     motivo_do_fecho: Mutex<String>,
+    /// So' durante o handshake: ate' quando esperar.
+    limite: Mutex<Option<Instant>>,
 }
 
 impl Conexao {
@@ -119,7 +129,17 @@ impl Conexao {
             lock_envio: Mutex::new(()),
             fechada: AtomicBool::new(false),
             motivo_do_fecho: Mutex::new(String::new()),
+            limite: Mutex::new(Some(Instant::now() + PRAZO_DO_HANDSHAKE)),
         })
+    }
+
+    fn limite(&self) -> Option<Instant> {
+        *self.limite.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Daqui em diante o `receber` volta a esperar o quanto for preciso.
+    fn terminar_handshake(&self) {
+        *self.limite.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     fn enviar_bruto(&self, payload: &[u8]) -> io::Result<()> {
@@ -127,13 +147,26 @@ impl Conexao {
         let mut quadro = Vec::with_capacity(4 + payload.len());
         quadro.extend_from_slice(&(payload.len() as u32).to_be_bytes());
         quadro.extend_from_slice(payload);
-        (&self.sock).write_all(&quadro)
+        for pedaco in quadro.chunks(PEDACO_DE_ENVIO) {
+            if let Err(e) = (&self.sock).write_all(pedaco) {
+                // O frame pode ter ido pela METADE: a conexao nao serve mais.
+                self.fechar(&format!("o envio falhou ({e})"));
+                return Err(e);
+            }
+        }
+        Ok(())
     }
 
     fn receber_exato(&self, n: usize) -> io::Result<Vec<u8>> {
         let mut buf = vec![0u8; n];
         let mut lido = 0;
         while lido < n {
+            if self.limite().is_some_and(|l| Instant::now() >= l) {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("o outro PC aceitou a conexao mas nao respondeu em {} s", PRAZO_DO_HANDSHAKE.as_secs()),
+                ));
+            }
             match (&self.sock).read(&mut buf[lido..]) {
                 Ok(0) => {
                     return Err(io::Error::new(
@@ -161,7 +194,8 @@ impl Conexao {
     fn receber_bruto(&self) -> Resultado<Vec<u8>> {
         let cab = self.receber_exato(4)?;
         let tamanho = u32::from_be_bytes([cab[0], cab[1], cab[2], cab[3]]) as usize;
-        if tamanho > TAMANHO_MAXIMO {
+        let teto = if self.limite().is_some() { TETO_NO_HANDSHAKE } else { TAMANHO_MAXIMO };
+        if tamanho > teto {
             return Err(Erro::Protocolo(format!("frame de {tamanho} bytes excede o teto")));
         }
         Ok(self.receber_exato(tamanho)?)
@@ -256,6 +290,7 @@ pub fn aceitar(sock: TcpStream, segredo: &str, info: &Value) -> Resultado<(Conex
     let mut ok = Map::new();
     ok.insert("ok".into(), json!(true));
     conn.enviar(&mesclar(ok, info))?;
+    conn.terminar_handshake();
     Ok((conn, resposta))
 }
 
@@ -290,6 +325,11 @@ pub fn conectar(ip: &str, porta: u16, segredo: &str, info: &Value) -> Resultado<
 
     let ola = match conn.receber() {
         Ok(o) => o,
+        // Silencio nao e' recusa: a chave nao tem culpa.
+        Err(Erro::Rede(e)) if e.kind() == io::ErrorKind::TimedOut => {
+            conn.fechar("");
+            return Err(Erro::Rede(e));
+        }
         Err(_) => {
             conn.fechar("");
             // O servidor fecha sem responder justamente quando a chave nao confere.
@@ -304,6 +344,7 @@ pub fn conectar(ip: &str, porta: u16, segredo: &str, info: &Value) -> Resultado<
         conn.fechar("");
         return Err(Erro::Protocolo("servidor recusou o handshake".into()));
     }
+    conn.terminar_handshake();
     Ok((conn, ola))
 }
 
@@ -360,6 +401,38 @@ mod testes {
         let (s, c) = par("uma", "outra");
         assert!(matches!(s, Err(Erro::Protocolo(_))));
         assert!(matches!(c, Err(Erro::Protocolo(_))));
+    }
+
+    #[test]
+    fn servidor_que_aceita_e_nao_fala_nao_prende_o_cliente() {
+        let ouvinte = TcpListener::bind("127.0.0.1:0").unwrap();
+        let porta = ouvinte.local_addr().unwrap().port();
+        let inicio = Instant::now();
+        let r = conectar("127.0.0.1", porta, "k", &json!({}));
+        assert!(matches!(r, Err(Erro::Rede(e)) if e.kind() == io::ErrorKind::TimedOut));
+        assert!(inicio.elapsed() < PRAZO_DO_HANDSHAKE + Duration::from_secs(1));
+    }
+
+    #[test]
+    fn depois_do_handshake_o_silencio_longo_nao_derruba() {
+        let (s, c) = par("k", "k");
+        let (conn_s, conn_c) = (s.unwrap().0, c.unwrap().0);
+        assert!(conn_c.limite().is_none() && conn_s.limite().is_none());
+        let t = thread::spawn(move || conn_c.receber().map(|m| m["ok"].clone()));
+        thread::sleep(PRAZO_DO_HANDSHAKE + Duration::from_millis(500));
+        conn_s.enviar(&json!({"ok": 7})).unwrap();
+        assert_eq!(t.join().unwrap().unwrap(), 7);
+    }
+
+    #[test]
+    fn envio_que_falha_fecha_a_conexao() {
+        let (s, c) = par("k", "k");
+        let (_conn_s, conn_c) = (s.unwrap().0, c.unwrap().0); // o outro lado nunca le
+        let grande = json!({"d": "x".repeat(8 * 1024 * 1024)});
+        let falhou = (0..4).any(|_| conn_c.enviar(&grande).is_err());
+        assert!(falhou);
+        assert!(conn_c.motivo_do_fecho().contains("o envio falhou"));
+        assert!(conn_c.receber().is_err());
     }
 
     #[test]
