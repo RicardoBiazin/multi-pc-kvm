@@ -91,10 +91,10 @@ jobs:
           echo "" >> NOTES.md
           echo "---" >> NOTES.md
           echo "" >> NOTES.md
-          echo "Baixe o \`MultiPC-KVM.exe\` abaixo e copie **o mesmo arquivo** para cada PC." >> NOTES.md
+          echo "Baixe o \`MultiPC-KVM.exe\` e o \`instalar.bat\` para a mesma pasta, em cada PC, e rode o \`instalar.bat\`: ele instala em Arquivos de Programas e leva a configuração que já existe naquele PC." >> NOTES.md
           echo "Não leve o \`config.json\` junto: ele carrega a identidade da máquina de origem." >> NOTES.md
           echo "" >> NOTES.md
-          echo "Depois de trocar o \`.exe\`, rode o \`ligar-inicio-automatico.bat\` (pede Administrador sozinho)." >> NOTES.md
+          echo "Se preferir trocar o \`.exe\` à mão, rode depois o \`ligar-inicio-automatico.bat\` (pede Administrador sozinho)." >> NOTES.md
 
       - name: Publicar o Release com o executavel
         env:
@@ -104,7 +104,7 @@ jobs:
         # pelo mesmo download que o .exe.
         shell: bash
         run: |
-          ANEXOS=("dist/MultiPC-KVM.exe" "ligar-inicio-automatico.bat" "ativar-agente-rust.bat" "desativar-agente-rust.bat")
+          ANEXOS=("dist/MultiPC-KVM.exe" "instalar.bat" "ligar-inicio-automatico.bat" "ativar-agente-rust.bat" "desativar-agente-rust.bat")
           # O agente em Rust vai junto quando compilou: e' so' copiar para a pasta do
           # MultiPC-KVM.exe e ligar `agente_rust` no config.json.
           if [ -f rust/target/release/kvm-agente.exe ]; then ANEXOS+=("rust/target/release/kvm-agente.exe"); fi

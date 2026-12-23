@@ -7,6 +7,7 @@ so' precisa saber qual da lista e' ela ("Este PC e'").
     MultiPC-KVM.exe                 janela de configuracao
     MultiPC-KVM.exe --sem-janela    sobe direto pelo config gravado
     MultiPC-KVM.exe --sem-captura   servidor so' com area de transferencia (teste)
+    MultiPC-KVM.exe --instalar      poe o programa em Arquivos de Programas
 
 Os dois modos abaixo sao chamados pelo Windows, nao por gente (ver servico.py):
 
@@ -80,7 +81,7 @@ def conferir_o_proprio_pacote() -> str:
 MODULOS_DO_PROGRAMA = (
     "alvo", "arquivos", "atualizacao", "audio", "aviso", "bandeja", "borda", "cliente", "cursor_virtual", "politica",
     "clipboard_win", "configuracao", "contador", "descoberta", "diagnostico",
-    "energia", "entrada_win", "interface", "layout", "motor", "protocolo", "redes",
+    "energia", "entrada_win", "instalacao", "interface", "layout", "motor", "protocolo", "redes",
     "relatorio", "servico", "servidor", "sessao_win", "tema", "wol",
 )
 
@@ -110,6 +111,48 @@ def conferir_pacote() -> int:
         if sys.stderr:
             sys.stderr.write(erro)
         return 4
+
+
+def mostrar_caixa(texto: str, icone: int) -> int:
+    """Caixa de mensagem na frente de tudo, para os modos sem janela."""
+    import ctypes
+    FRENTE = 0x10000 | 0x40000  # MB_SETFOREGROUND | MB_TOPMOST
+    return ctypes.windll.user32.MessageBoxW(None, texto, conf.APP, icone | FRENTE)
+
+
+def instalar(silencioso: bool) -> int:
+    """`--instalar`: devolve 0 se instalou, 5 se nao (o log e a caixa dizem por que)."""
+    import instalacao
+    try:
+        texto, codigo = instalacao.instalar(), 0
+    except instalacao.ErroDeInstalacao as exc:
+        texto, codigo = f"Nao instalei: {exc}", 5
+        logging.getLogger("app").error("%s", texto)
+    if not silencioso:
+        mostrar_caixa(texto, 0x10 if codigo else 0x40)
+    return codigo
+
+
+def abrir_a_instalada() -> bool:
+    """Esta e' outra copia do programa instalado? Oferece abrir a certa.
+
+    Devolve True se abriu a outra, e esta deve sair.
+    """
+    import subprocess
+    import atualizacao
+    import instalacao
+    exe = instalacao.copia_instalada()
+    if exe is None:
+        return False
+    SIM_OU_NAO, SIM = 0x4 | 0x20, 6
+    if mostrar_caixa(
+            f"O programa em uso neste PC esta' em\n{exe.parent}\n\nEsta e' outra "
+            f"copia, em\n{conf.pasta_do_executavel()}\n\nO que voce mudar aqui nao "
+            f"vale para o programa em uso. Abrir o que esta' em uso?",
+            SIM_OU_NAO) != SIM:
+        return False
+    subprocess.Popen([str(exe)], close_fds=True, env=atualizacao.ambiente_limpo())
+    return True
 
 
 def precarregar_modulos() -> None:
@@ -169,6 +212,11 @@ def main() -> int:
                    help=argparse.SUPPRESS)  # o empacotar.py chama; ver la'
     p.add_argument("--pos-atualizacao", action="store_true",
                    help=argparse.SUPPRESS)  # o ajudante da atualizacao; ver atualizacao.py
+    p.add_argument("--instalar", action="store_true",
+                   help="instala em Arquivos de Programas, levando a configuracao "
+                        "e o inicio automatico deste PC (pede Administrador)")
+    p.add_argument("--silencioso", action="store_true",
+                   help="com --instalar: sem caixa de mensagem, so' log e codigo de saida")
     args = p.parse_args()
 
     if args.conferir_pacote:
@@ -180,6 +228,10 @@ def main() -> int:
         configurar_log("", args.verboso, "atualizacao")
         import atualizacao
         return atualizacao.pos_atualizacao()
+
+    if args.instalar:
+        configurar_log("", args.verboso, "instalacao")
+        return instalar(args.silencioso)
 
     # Versao recem-instalada pela atualizacao: avisa o ajudante que ficou de pe'.
     import atualizacao
@@ -286,6 +338,8 @@ def main() -> int:
         return servico.rodar_agente(cfg)
 
     if not args.sem_janela:
+        if abrir_a_instalada():
+            return 0
         import interface
         interface.abrir(cfg, farol)
         return 0

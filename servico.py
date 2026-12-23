@@ -226,8 +226,8 @@ def escolher_agente(desktop: str, permitir_rust: bool = True,
     return executavel, comando, False
 
 
-def xml_da_tarefa() -> str:
-    """Definicao da tarefa.
+def xml_da_tarefa(executavel: str = "") -> str:
+    """Definicao da tarefa. `executavel` vazio = este mesmo programa.
 
     Os ajustes que nao sao obvios, e sem os quais isto nao serviria:
 
@@ -249,7 +249,8 @@ def xml_da_tarefa() -> str:
         ele caiu de novo e ninguem mais o chamou. O logon cobre todo caminho
         que termina com alguem na frente da maquina.
     """
-    executavel, argumentos = _binario()
+    este, argumentos = _binario()
+    executavel = executavel or este
     return f"""<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
@@ -331,14 +332,30 @@ def rodando() -> bool:
         return False
 
 
-def instalar() -> None:
-    """Registra (ou atualiza) a tarefa e a poe no ar. Exige Administrador."""
+def registrada() -> tuple[str, pathlib.Path] | None:
+    """(definicao em XML, executavel) da tarefa como esta' registrada, ou None."""
+    tarefa = _tarefa()
+    if tarefa is None:
+        return None
+    # O caminho pode vir entre aspas, se quem registrou foi o schtasks.
+    executavel = str(tarefa.Definition.Actions.Item(1).Path).strip().strip('"')
+    return str(tarefa.Xml), pathlib.Path(executavel)
+
+
+def registrar(xml: str, rodar: bool) -> None:
+    """Registra (ou atualiza) a tarefa com esta definicao. Exige Administrador."""
     pasta = _agendador()
     # 6 = TASK_CREATE_OR_UPDATE, 5 = TASK_LOGON_SERVICE_ACCOUNT.
-    pasta.RegisterTask(NOME, xml_da_tarefa(), 6, None, None, 5)
-    log.info("tarefa %s registrada: %s %s", NOME, *_binario())
-    if not rodando():
+    pasta.RegisterTask(NOME, xml, 6, None, None, 5)
+    log.info("tarefa %s registrada", NOME)
+    if rodar and not rodando():
         pasta.GetTask(NOME).Run(None)
+
+
+def instalar() -> None:
+    """Registra (ou atualiza) a tarefa e a poe no ar. Exige Administrador."""
+    registrar(xml_da_tarefa(), rodar=True)
+    log.info("inicio automatico: %s %s", *_binario())
 
 
 def remover() -> None:

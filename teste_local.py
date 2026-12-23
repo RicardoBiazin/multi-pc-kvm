@@ -5545,6 +5545,238 @@ def teste_clipboard_insiste() -> None:
         cw.log.setLevel(nivel)
 
 
+def teste_instalacao() -> None:
+    """Mudar o programa para Arquivos de Programas sem perder nada, e voltar se falhar.
+
+    Nada aqui toca na tarefa, no firewall nem em Program Files de verdade: as pastas
+    sao temporarias e o que fala com o Windows e' trocado por uma imitacao.
+    """
+    print("instalacao em Arquivos de Programas")
+    import tempfile
+
+    import atualizacao as atu
+    import instalacao as ins
+    import motor
+    import servico as svc
+
+    # -- quem pode alterar uma pasta (leitura de permissoes de verdade)
+    checar("Arquivos de Programas: so' Administrador altera",
+           ins.quem_pode_alterar(ins.pasta_de_programas()) == set(),
+           str(ins.quem_pode_alterar(ins.pasta_de_programas())))
+    with tempfile.TemporaryDirectory() as tmp:
+        checar("pasta do usuario: ele altera, e a funcao ve'",
+               bool(ins.quem_pode_alterar(pathlib.Path(tmp))))
+
+    # -- a tarefa: outro executavel, com espaco no caminho
+    com_espaco = r"C:\Program Files\MultiPC-KVM\MultiPC-KVM.exe"
+    checar("a tarefa aceita um executavel de outro lugar",
+           f"<Command>{com_espaco}</Command>" in svc.xml_da_tarefa(com_espaco))
+    try:
+        import win32com.client
+        agendador = win32com.client.Dispatch("Schedule.Service")
+        agendador.Connect()
+        definicao = agendador.NewTask(0)
+        definicao.XmlText = svc.xml_da_tarefa(com_espaco)
+        checar("e o Agendador entende o caminho com espaco",
+               definicao.Actions.Item(1).Path == com_espaco)
+    except Exception as exc:
+        checar("e o Agendador entende o caminho com espaco", False, str(exc)[:70])
+    tarefa_real = svc._tarefa
+    acao = type("A", (), {"Path": f'"{com_espaco}"'})()
+    svc._tarefa = lambda: type("T", (), {
+        "Xml": "<x/>", "Definition": type("D", (), {"Actions": type("L", (), {
+            "Item": lambda s, i: acao})()})()})()
+    try:
+        checar("le' o executavel da tarefa, com ou sem aspas",
+               svc.registrada() == ("<x/>", pathlib.Path(com_espaco)))
+    finally:
+        svc._tarefa = tarefa_real
+
+    # -- a instalacao inteira, com o Windows de mentira
+    trocas = [(svc, "registrada"), (svc, "rodando"), (svc, "parar_tarefa"),
+              (svc, "registrar"), (svc, "_rodar"), (motor, "outro_motor_no_ar"),
+              (atu, "processos_antigos"), (atu, "conferir_executavel"),
+              (diagnostico, "elevado"), (diagnostico, "liberar"),
+              (conf, "proteger_arquivo"), (ins, "quem_pode_alterar"),
+              (ins, "_criar_atalho"), (ins, "TEMPO_DE_PE"), (ins, "PRAZO_PARA_SUBIR"),
+              (ins, "ESPERA_DO_ANTIGO")]
+    originais = [(m, n, getattr(m, n)) for m, n in trocas]
+
+    def cenario(tmp: str, *, sobe=True, confere=True, admin=True, larga=False,
+                instalado_no_destino=False, com_tarefa=True, firewall=True):
+        """Monta as pastas e o Windows de mentira. Devolve (pastas, passos)."""
+        raiz = pathlib.Path(tmp)
+        antiga, baixado = raiz / "Dev", raiz / "baixado"
+        destino = raiz / "Program Files" / "MultiPC-KVM"
+        for p in (antiga, baixado, destino.parent):
+            p.mkdir(parents=True)
+        em_uso = destino if instalado_no_destino else antiga
+        em_uso.mkdir(exist_ok=True)
+        (em_uso / "MultiPC-KVM.exe").write_bytes(b"velho")
+        (em_uso / "config.json").write_text('{"chave": "a-deste-pc", "porta": 25000}')
+        (em_uso / "uso.json").write_text("{}")
+        (em_uso / "kvm-agente.exe").write_bytes(b"rust")
+        (baixado / "MultiPC-KVM.exe").write_bytes(b"novo")
+        (baixado / "config.json").write_text('{"chave": "de-outro-pc"}')
+        passos: list[tuple] = []
+        no_ar = {"exe": em_uso / "MultiPC-KVM.exe" if com_tarefa else None}
+
+        def registrar(xml, rodar):
+            novo = "Program Files" in xml or xml == "XML-DO-DESTINO"
+            alvo = destino if novo else antiga
+            passos.append(("registrar", xml, rodar))
+            conteudo = (alvo / "MultiPC-KVM.exe").read_bytes()
+            if rodar and (sobe or conteudo == b"velho"):
+                no_ar["exe"] = alvo / "MultiPC-KVM.exe"
+
+        def parar():
+            passos.append(("parar",))
+            no_ar["exe"] = None
+
+        xml_velho = "XML-DO-DESTINO" if instalado_no_destino else "XML-ANTIGO"
+        svc.registrada = lambda: ((xml_velho, em_uso / "MultiPC-KVM.exe")
+                                  if com_tarefa else None)
+        svc.rodando = lambda: no_ar["exe"] is not None
+        svc.parar_tarefa = parar
+        svc.registrar = registrar
+        svc._rodar = lambda *a: passos.append(("rodar", *a)) or (0, "")
+        motor.outro_motor_no_ar = lambda *a: no_ar["exe"] is not None
+        atu.processos_antigos = lambda exe, t: [1] if no_ar["exe"] == exe else []
+        atu.conferir_executavel = lambda p: (
+            passos.append(("conferir", p.read_bytes())), confere)[1]
+        diagnostico.elevado = lambda: admin
+        diagnostico.liberar = lambda tcp, udp, exe="": (
+            passos.append(("firewall", tcp, exe)), (firewall, "sem permissao"))[1]
+        conf.proteger_arquivo = lambda p: (
+            passos.append(("proteger", p, p.read_bytes())), True)[1]
+        ins.quem_pode_alterar = lambda p: {"S-1-1-0"} if larga else set()
+        ins._criar_atalho = lambda exe: passos.append(("atalho", exe))
+        ins.TEMPO_DE_PE, ins.PRAZO_PARA_SUBIR, ins.ESPERA_DO_ANTIGO = 0.1, 1.5, 1.0
+        return antiga, baixado, destino, passos
+
+    def rodar(baixado, destino) -> tuple[bool, str]:
+        try:
+            return True, ins.instalar(baixado / "MultiPC-KVM.exe", destino)
+        except ins.ErroDeInstalacao as exc:
+            return False, str(exc)
+
+    nomes = lambda passos: [p[0] for p in passos]
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            antiga, baixado, destino, passos = cenario(tmp)
+            ok, texto = rodar(baixado, destino)
+            checar("muda de pasta", ok, texto)
+            checar("com o .exe novo",
+                   (destino / "MultiPC-KVM.exe").read_bytes() == b"novo")
+            checar("o config.json e' o DESTE PC, e nao o que veio com o download",
+                   "a-deste-pc" in (destino / "config.json").read_text())
+            checar("a permissao fecha antes de a chave entrar no arquivo",
+                   ("proteger", destino / "config.json", b"") in passos)
+            checar("leva a contagem de uso e o agente em Rust",
+                   (destino / "uso.json").is_file()
+                   and (destino / "kvm-agente.exe").read_bytes() == b"rust")
+            checar("confere o .exe novo antes de parar o antigo",
+                   nomes(passos).index("conferir") < nomes(passos).index("parar"))
+            checar("libera o firewall do lugar novo, na porta do config, antes de subir",
+                   ("firewall", 25000, str(destino / "MultiPC-KVM.exe")) in passos
+                   and nomes(passos).index("firewall") < nomes(passos).index("registrar"))
+            checar("aponta a tarefa para o lugar novo",
+                   str(destino / "MultiPC-KVM.exe")
+                   in next(p for p in passos if p[0] == "registrar")[1])
+            checar("a pasta antiga fica intacta",
+                   (antiga / "MultiPC-KVM.exe").read_bytes() == b"velho"
+                   and (antiga / "config.json").is_file())
+            checar("e o texto diz que ela ainda tem a chave",
+                   str(antiga) in texto and "chave" in texto)
+            checar("nao sobra arquivo de passagem",
+                   not list(destino.glob("*.novo.exe")) + list(destino.glob("*.antigo.exe")))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            antiga, baixado, destino, passos = cenario(tmp, sobe=False)
+            ok, texto = rodar(baixado, destino)
+            checar("nao ficou no ar: nao da' por instalado", not ok and "Voltou" in texto,
+                   texto)
+            checar("e a tarefa antiga volta, rodando",
+                   passos[-1] == ("registrar", "XML-ANTIGO", True) and svc.rodando())
+            checar("com o firewall do lugar antigo",
+                   [p for p in passos if p[0] == "firewall"][-1][2]
+                   == str(antiga / "MultiPC-KVM.exe"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            antiga, baixado, destino, passos = cenario(tmp, instalado_no_destino=True)
+            ok, texto = rodar(baixado, destino)
+            checar("por cima da instalada: troca so' o .exe",
+                   ok and (destino / "MultiPC-KVM.exe").read_bytes() == b"novo"
+                   and "a-deste-pc" in (destino / "config.json").read_text()
+                   and "proteger" not in nomes(passos), texto)
+        with tempfile.TemporaryDirectory() as tmp:
+            antiga, baixado, destino, passos = cenario(tmp, instalado_no_destino=True,
+                                                       sobe=False)
+            ok, texto = rodar(baixado, destino)
+            checar("por cima, e nao subiu: o .exe anterior volta",
+                   not ok and (destino / "MultiPC-KVM.exe").read_bytes() == b"velho"
+                   and svc.rodando(), texto)
+
+        for nome, opcoes in (("sem Administrador", {"admin": False}),
+                             ("pasta que qualquer um altera", {"larga": True}),
+                             (".exe que nao confere", {"confere": False})):
+            with tempfile.TemporaryDirectory() as tmp:
+                antiga, baixado, destino, passos = cenario(tmp, **opcoes)
+                ok, texto = rodar(baixado, destino)
+                checar(f"{nome}: recusa sem parar nada",
+                       not ok and "Nada foi alterado" in texto and svc.rodando()
+                       and "parar" not in nomes(passos)
+                       and not (destino / "MultiPC-KVM.exe").exists()
+                       and not list(destino.glob("*.novo.exe")), texto)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            antiga, baixado, destino, passos = cenario(tmp, com_tarefa=False,
+                                                       firewall=False)
+            ok, texto = rodar(baixado, destino)
+            checar("sem inicio automatico: instala e nao registra tarefa",
+                   ok and "registrar" not in nomes(passos)
+                   and "Iniciar com o Windows" in texto, texto)
+            checar("firewall que falhou aparece no texto",
+                   "Liberar no Firewall" in texto)
+
+        # -- outra copia aberta por engano
+        with tempfile.TemporaryDirectory() as tmp:
+            antiga, baixado, destino, passos = cenario(tmp)
+            exe_real, congelado = sys.executable, getattr(sys, "frozen", False)
+            checar("do codigo-fonte nao pergunta nada", ins.copia_instalada() is None)
+            try:
+                sys.frozen = True
+                sys.executable = str(baixado / "MultiPC-KVM.exe")
+                checar("copia fora do lugar: mostra a que esta' em uso",
+                       ins.copia_instalada() == antiga / "MultiPC-KVM.exe")
+                sys.executable = str(antiga / "MultiPC-KVM.exe")
+                checar("a propria instalada: nada a perguntar",
+                       ins.copia_instalada() is None)
+            finally:
+                sys.executable = exe_real
+                if congelado:
+                    sys.frozen = congelado
+                else:
+                    del sys.frozen
+    finally:
+        for m, n, valor in originais:
+            setattr(m, n, valor)
+
+    # -- a regra do firewall da pasta ANTIGA nao vale para o lugar novo
+    netsh_real, exe_real = diagnostico._netsh, sys.executable
+    diagnostico._netsh = lambda *a: (0, r"Programa: C:\Dev\MultiPC-KVM.exe")
+    try:
+        sys.frozen = True
+        sys.executable = com_espaco
+        checar("regra presa a' pasta antiga conta como inexistente",
+               not diagnostico.regras_existem())
+        sys.executable = r"C:\Dev\MultiPC-KVM.exe"
+        checar("e a do caminho certo conta", diagnostico.regras_existem())
+    finally:
+        diagnostico._netsh, sys.executable = netsh_real, exe_real
+        del sys.frozen
+
+
 def teste_supervisor_morre_com_o_pai() -> None:
     """Parar a tarefa tem de parar o programa.
 
@@ -5666,6 +5898,7 @@ def main() -> int:
     teste_audio_vai_para_o_ip_real()
     teste_clipboard_insiste()
     teste_sair_da_bandeja_para_de_verdade()
+    teste_instalacao()
     teste_supervisor_morre_com_o_pai()
     teste_desligar_hibernar_acordar()
     teste_portaudio_unico()

@@ -68,9 +68,12 @@ Baixe o `MultiPC-KVM.exe` em [Releases](../../releases), ou compile do código c
 O mesmo `.exe` serve para todos os PCs — quem é servidor e quem é cliente sai do
 layout que você monta na janela.
 
-1. Copie o `MultiPC-KVM.exe` para cada PC e **abra em todos** (ele pede
-   Administrador). Enquanto o programa está aberto ele se anuncia na rede, então
-   deixe todos abertos enquanto configura.
+1. Em cada PC, ponha o `MultiPC-KVM.exe` e o `instalar.bat` na mesma pasta e dê dois
+   cliques no `instalar.bat`: ele instala em `C:\Program Files\MultiPC-KVM` e cria o
+   atalho no menu Iniciar (veja [por que ali](#instalar-em-arquivos-de-programas)). O
+   `.exe` também roda de qualquer pasta, sem instalar.
+   **Abra em todos** (ele pede Administrador). Enquanto o programa está aberto ele se
+   anuncia na rede, então deixe todos abertos enquanto configura.
 2. Clique em **Liberar no Firewall** nos dois PCs (cria as regras de entrada
    para 24810/TCP e 24811-24812/UDP). Se aparecer a faixa laranja avisando que a rede
    é **Pública**, resolva isso primeiro: nesse modo o Windows bloqueia tudo o
@@ -104,6 +107,38 @@ A chave em si não trafega no anúncio — só os 8 primeiros dígitos do hash d
 > de 16 caracteres, ou poucos caracteres diferentes), e o log também. Ela continua
 > funcionando: o aviso não bloqueia. Para trocar sem ficar de fora: **Gerar** e
 > **Copiar** no servidor, cole e salve no cliente, e só então salve no servidor.
+
+## Instalar em Arquivos de Programas
+
+O início automático roda o `.exe` como **SYSTEM**. Se ele mora numa pasta que um
+usuário comum altera (`C:\Dev`, a área de trabalho, uma pasta compartilhada), qualquer
+programa desse usuário pode trocar o `.exe` e virar SYSTEM no próximo boot. Em
+`C:\Program Files` só Administrador altera.
+
+O **`instalar.bat`** (v2.11.0, vem no Release; equivale a `MultiPC-KVM.exe --instalar`)
+instala ali **e também muda uma instalação que já funciona**, sem reconfigurar nada.
+Rode-o de qualquer pasta, em cada PC:
+
+1. Acha a instalação atual pela tarefa `MultiPCKVM`.
+2. Copia o `.exe` novo e o confere, com o antigo ainda no ar.
+3. Para o antigo e leva o `config.json` **daquele PC** (só SYSTEM e Administradores
+   leem), a contagem de uso e o `kvm-agente.exe`. Um `config.json` que tenha vindo
+   junto com o download é ignorado se já houver instalação.
+4. Refaz as regras do Firewall, que são presas ao caminho do `.exe`, e aponta a tarefa
+   para o lugar novo.
+5. Espera o programa ficar no ar por 10 s seguidos. Se não ficar em 90 s, **volta tudo
+   como estava**. O motivo fica no `multipc-kvm-instalacao.log`, ao lado do instalador.
+
+O teclado e o mouse compartilhados param por cerca de um minuto. Se a janela do programa
+estiver aberta, feche-a antes: o instalador a encerra.
+
+A pasta antiga fica intacta, com o `config.json` dela (e a chave dentro). Quando estiver
+tudo certo, apague os dois. Se abrir o `.exe` antigo por engano, ele avisa que o
+programa em uso é outro e oferece abri-lo.
+
+A atualização automática continua funcionando dali, e rodar um `instalar.bat` mais novo por
+cima também atualiza. Os **logs** passam a ficar em `C:\Program Files\MultiPC-KVM`. Para
+desinstalar: desmarque *Iniciar com o Windows*, feche o programa e apague a pasta.
 
 ## Iniciar com o Windows (e na tela de bloqueio)
 
@@ -239,9 +274,10 @@ também. Ficam dois servidores, cada um recusando o handshake do outro, e nada
 conecta. Desde a 2.1.6 o programa detecta isso pelo IP e assume a identidade
 certa, registrando `IDENTIDADE:` no log; ainda assim, copie só o `.exe`.
 
-O `config.json` ao lado do `.exe` contém a **chave compartilhada** e fica
-legível para quem tem acesso àquela pasta — no `%APPDATA%` era só seu. Se isso
-importar na sua máquina, ponha o `.exe` numa pasta com permissão restrita.
+O `config.json` ao lado do `.exe` contém a **chave compartilhada**, e o programa o
+fecha para SYSTEM e Administradores. O `.exe` em si continua com a permissão da pasta:
+[instale em Arquivos de Programas](#instalar-em-arquivos-de-programas) para que só
+Administrador possa trocá-lo.
 
 Para pôr no ar sem reiniciar — depois de trocar o `.exe`, por exemplo —, dê um
 duplo clique em **`ligar-inicio-automatico.bat`** (vem no Release, ao lado do
@@ -714,7 +750,7 @@ Só vale quando **tudo** isto é verdade; na dúvida o agente é o de sempre (Py
 | Configuração | `%APPDATA%\MultiPC-KVM\config.json` — ou ao lado do `.exe`, que tem prioridade e é o que o início automático lê |
 
 Log e relatórios ficam **ao lado do executável**, que é onde se procura. Se essa
-pasta não aceitar escrita (`.exe` numa pasta protegida, pendrive travado), os
+pasta não aceitar escrita (pendrive travado, por exemplo), os
 dois caem para `%APPDATA%\MultiPC-KVM\` em vez de impedir o programa de abrir — a
 primeira linha do log diz qual pasta está em uso. O botão **Abrir pasta**, no
 painel *Registro*, abre a pasta certa nos dois casos.

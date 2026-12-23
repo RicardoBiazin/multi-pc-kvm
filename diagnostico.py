@@ -210,8 +210,11 @@ def regras_existem() -> bool:
     codigo, saida = _netsh("show", "rule", f"name={REGRA_TCP}", "verbose")
     if codigo != 0:
         return False
-    exe = f"{conf.APP_ARQUIVO}.exe".lower()
-    return exe in saida.lower()
+    # O caminho INTEIRO: o programa muda de pasta (ver instalacao.py) e a regra da
+    # pasta antiga tem o mesmo nome de arquivo.
+    exe = (sys.executable if getattr(sys, "frozen", False)
+           else f"{conf.APP_ARQUIVO}.exe")
+    return exe.lower() in saida.lower()
 
 
 REGRA_AGENTE_RUST = f"{conf.APP} (agente Rust, busca na rede UDP)"
@@ -247,8 +250,10 @@ def liberar_agente_rust(exe: str, porta_udp: int) -> tuple[bool, str]:
     return True, "liberado"
 
 
-def liberar(porta_tcp: int, porta_udp: int) -> tuple[bool, str]:
+def liberar(porta_tcp: int, porta_udp: int, exe: str = "") -> tuple[bool, str]:
     """Cria as regras de entrada. Precisa de Administrador -- o .exe ja' roda assim.
+
+    `exe` vazio = este mesmo programa; o instalador passa o do lugar novo.
 
     As regras sao presas ao EXECUTAVEL e valem em TODOS os perfis de rede.
     Ate' a v1.3 eram o contrario -- qualquer programa, so' nos perfis privado e
@@ -269,7 +274,8 @@ def liberar(porta_tcp: int, porta_udp: int) -> tuple[bool, str]:
     # publica seria pior que o problema. Nesse caso ficamos na regra antiga --
     # por porta, so' nos perfis privado e de dominio -- e o texto de retorno diz
     # que foi isso, para ninguem concluir que esta' igual ao .exe.
-    exe = sys.executable if getattr(sys, "frozen", False) else ""
+    if not exe and getattr(sys, "frozen", False):
+        exe = sys.executable
     # As antigas saem junto: ficaram sem efeito quando o programa foi renomeado
     # (apontavam para o executavel anterior) e so' confundem quem audita.
     for nome in (REGRA_TCP, REGRA_UDP, *REGRAS_ANTIGAS):
