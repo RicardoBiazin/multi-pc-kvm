@@ -13,7 +13,8 @@ Serve para MUDAR uma instalacao que ja' funciona, sem reconfigurar nada:
    de uso e o agente em Rust;
 4. refaz as regras do Firewall, que sao presas ao caminho do .exe, e aponta a tarefa
    para o lugar novo;
-5. espera o motor ficar de pe'. Se nao ficar, volta tudo como estava.
+5. espera o agente novo dizer que o motor esta' de pe' (`instalacao-ok.txt`). Se nao
+   disser, volta tudo como estava.
 
 A pasta antiga fica intacta: e' dela que se volta atras. Roda-se de novo por cima
 de uma instalacao em Arquivos de Programas para trocar o .exe por um mais novo.
@@ -44,8 +45,7 @@ ACOMPANHANTES = (servico.NOME_DO_AGENTE_RUST, "ligar-inicio-automatico.bat",
                  "ativar-agente-rust.bat", "desativar-agente-rust.bat")
 
 ESPERA_DO_ANTIGO = 15.0   # s ate' os processos antigos sairem; depois sao mortos
-PRAZO_PARA_SUBIR = 90.0   # s ate' o motor novo estar no ar
-TEMPO_DE_PE = 10.0        # s seguidos no ar para dizer que deu certo
+PRAZO_PARA_SUBIR = 90.0   # s ate' o agente novo dizer que esta' de pe'
 
 CSIDL_PROGRAM_FILES = 0x26
 SID_TRUSTEDINSTALLER = ("S-1-5-80-956008885-3418522649-1831038044-1853292631-"
@@ -91,9 +91,23 @@ def quem_pode_alterar(pasta: pathlib.Path) -> set[str]:
 
 
 def _processos(exes: set[pathlib.Path]) -> list[int]:
-    """PIDs do programa nestes caminhos, menos o deste instalador."""
-    return [p for exe in exes
-            for p in atualizacao.processos_antigos(exe, time.time() + 1)]
+    """PIDs do programa nestes caminhos, menos o deste instalador.
+
+    O supervisor e o agente rodam como SYSTEM, e o Windows pode nao dizer o caminho
+    deles a um Administrador: sem caminho, vale o nome. Na v2.11.0 eles ficavam fora
+    da lista, e o instalador deu por morto o programa novo que estava no ar.
+    """
+    alvos = {str(p).casefold() for exe in exes
+             for p in (exe, exe.with_name(atualizacao.ARQ_ANTIGO))}
+    meus = {os.getpid(), os.getppid()}
+    achados = []
+    for pid, _pai, nome in atualizacao._listar_processos():
+        if pid in meus or nome.casefold() != NOME_DO_EXE.casefold():
+            continue
+        dados = atualizacao._criacao_e_imagem(pid)
+        if dados is None or dados[1].casefold() in alvos:
+            achados.append(pid)
+    return achados
 
 
 def _parar(exes: set[pathlib.Path]) -> None:
@@ -150,35 +164,44 @@ def _liberar_firewall(exe: pathlib.Path) -> str:
     return "" if ok else texto
 
 
-def _ficou_de_pe(exe: pathlib.Path, com_motor: bool) -> bool:
-    """A tarefa, um processo deste .exe e o motor no ar por TEMPO_DE_PE seguidos?
+def _pedir_resposta(pasta: pathlib.Path) -> None:
+    """Deixa o recado para o agente que vai nascer nesta pasta."""
+    (pasta / servico.ARQ_AGENTE_DE_PE).unlink(missing_ok=True)
+    (pasta / servico.ARQ_INSTALADOR_ESPERA).write_text(conf.VERSAO, encoding="utf-8")
 
-    `com_motor` False: antes da mudanca o motor ja' nao rodava (layout incompleto,
-    por exemplo); exigi-lo agora desfaria uma instalacao boa.
+
+def _ficou_de_pe(pasta: pathlib.Path) -> bool:
+    """O agente novo respondeu que o motor dele esta' ativo?
+
+    Quem diz e' o proprio agente. Olhar de fora (lista de processos, trava do motor)
+    depende do que o Windows deixa um Administrador ver de um processo SYSTEM.
     """
-    import motor
+    resposta = pasta / servico.ARQ_AGENTE_DE_PE
     limite = time.monotonic() + PRAZO_PARA_SUBIR
-    desde = None
-    while time.monotonic() < limite:
-        bem = (servico.rodando() and bool(_processos({exe}))
-               and (motor.outro_motor_no_ar() or not com_motor))
-        if not bem:
-            desde = None
-        elif desde is None:
-            desde = time.monotonic()
-        elif time.monotonic() - desde >= TEMPO_DE_PE:
-            return True
-        time.sleep(0.5)
-    return False
+    try:
+        while time.monotonic() < limite:
+            try:
+                if resposta.read_text(encoding="utf-8").strip() == conf.VERSAO:
+                    return True
+            except OSError:
+                pass
+            time.sleep(0.5)
+        log.warning("sem resposta do agente em %.0f s | tarefa no ar: %s | processos: "
+                    "%s", PRAZO_PARA_SUBIR, servico.rodando(),
+                    [(p, atualizacao._criacao_e_imagem(p)) for p in _processos(set())])
+        return False
+    finally:
+        for nome in (servico.ARQ_INSTALADOR_ESPERA, servico.ARQ_AGENTE_DE_PE):
+            (pasta / nome).unlink(missing_ok=True)
 
 
-def _criar_atalho(exe: pathlib.Path) -> None:
+def _criar_atalho(exe: pathlib.Path, pasta: str = "") -> None:
     """Atalho no menu Iniciar de todos os usuarios. E' conforto: falhar nao importa."""
     try:
         import win32com.client
         casca = win32com.client.Dispatch("WScript.Shell")
-        pasta = pathlib.Path(casca.SpecialFolders("AllUsersPrograms"))
-        atalho = casca.CreateShortcut(str(pasta / f"{conf.APP}.lnk"))
+        pasta = pasta or casca.SpecialFolders("AllUsersPrograms")
+        atalho = casca.CreateShortcut(str(pathlib.Path(pasta) / f"{conf.APP}.lnk"))
         atalho.TargetPath = str(exe)
         atalho.WorkingDirectory = str(exe.parent)
         atalho.Save()
@@ -187,8 +210,12 @@ def _criar_atalho(exe: pathlib.Path) -> None:
 
 
 def _desfazer(exe: pathlib.Path, trocou: bool, havia_exe: bool,
-              tarefa: tuple[str, pathlib.Path] | None, no_ar: bool) -> bool:
-    """Volta ao que era. Cada passo tenta, mesmo que o anterior falhe."""
+              tarefa: tuple[str, pathlib.Path] | None) -> bool:
+    """Volta ao que era. Cada passo tenta, mesmo que o anterior falhe.
+
+    A tarefa antiga sobe mesmo que estivesse parada: quem instala costuma sair do
+    programa antes, e ficaria sem teclado e mouse compartilhados sem saber por que.
+    """
     tudo_certo = True
 
     def passo(o_que: str, fazer) -> None:
@@ -206,7 +233,7 @@ def _desfazer(exe: pathlib.Path, trocou: bool, havia_exe: bool,
     if tarefa is not None:
         xml, exe_antigo = tarefa
         passo("refazer o firewall", lambda: _liberar_firewall(exe_antigo))
-        passo("devolver a tarefa", lambda: servico.registrar(xml, rodar=no_ar))
+        passo("devolver a tarefa", lambda: servico.registrar(xml, rodar=True))
     return tudo_certo
 
 
@@ -229,9 +256,7 @@ def instalar(origem: pathlib.Path | None = None,
         raise ErroDeInstalacao(f"este programa ja' e' o instalado em {destino}. "
                                "Nada foi alterado.")
 
-    import motor
     tarefa = servico.registrada()
-    no_ar, com_motor = servico.rodando(), motor.outro_motor_no_ar()
     exe_antigo = tarefa[1] if tarefa else None
     if exe_antigo is not None and exe_antigo.name.casefold() == NOME_DO_EXE.casefold():
         dados = exe_antigo.parent
@@ -273,15 +298,18 @@ def instalar(origem: pathlib.Path | None = None,
         os.replace(novo, exe)
         aviso = _liberar_firewall(exe)
         if tarefa is not None:
+            _pedir_resposta(destino)
             servico.registrar(servico.xml_da_tarefa(str(exe)), rodar=True)
-            if not _ficou_de_pe(exe, com_motor):
+            if not _ficou_de_pe(destino):
                 raise ErroDeInstalacao("o programa nao ficou no ar no lugar novo")
     except Exception as exc:
         log.error("a instalacao falhou; desfazendo", exc_info=True)
         novo.unlink(missing_ok=True)
-        voltou = _desfazer(exe, trocou, havia_exe, tarefa, no_ar)
+        voltou = _desfazer(exe, trocou, havia_exe, tarefa)
         raise ErroDeInstalacao(
-            f"{exc}. " + ("Voltou tudo como estava." if voltou else
+            f"{exc}. " + ("Voltou tudo como estava, com o programa antigo no ar."
+                          if voltou and tarefa else "Voltou tudo como estava."
+                          if voltou else
                           "NAO consegui voltar tudo como estava: abra o programa da "
                           "pasta antiga e marque 'Iniciar com o Windows'.")) from exc
 

@@ -5594,16 +5594,17 @@ def teste_instalacao() -> None:
 
     # -- a instalacao inteira, com o Windows de mentira
     trocas = [(svc, "registrada"), (svc, "rodando"), (svc, "parar_tarefa"),
-              (svc, "registrar"), (svc, "_rodar"), (motor, "outro_motor_no_ar"),
-              (atu, "processos_antigos"), (atu, "conferir_executavel"),
+              (svc, "registrar"), (svc, "_rodar"), (atu, "_listar_processos"),
+              (atu, "_criacao_e_imagem"), (atu, "conferir_executavel"),
               (diagnostico, "elevado"), (diagnostico, "liberar"),
               (conf, "proteger_arquivo"), (ins, "quem_pode_alterar"),
-              (ins, "_criar_atalho"), (ins, "TEMPO_DE_PE"), (ins, "PRAZO_PARA_SUBIR"),
+              (ins, "_criar_atalho"), (ins, "PRAZO_PARA_SUBIR"),
               (ins, "ESPERA_DO_ANTIGO")]
     originais = [(m, n, getattr(m, n)) for m, n in trocas]
 
     def cenario(tmp: str, *, sobe=True, confere=True, admin=True, larga=False,
-                instalado_no_destino=False, com_tarefa=True, firewall=True):
+                instalado_no_destino=False, com_tarefa=True, firewall=True,
+                parado=False):
         """Monta as pastas e o Windows de mentira. Devolve (pastas, passos)."""
         raiz = pathlib.Path(tmp)
         antiga, baixado = raiz / "Dev", raiz / "baixado"
@@ -5619,7 +5620,8 @@ def teste_instalacao() -> None:
         (baixado / "MultiPC-KVM.exe").write_bytes(b"novo")
         (baixado / "config.json").write_text('{"chave": "de-outro-pc"}')
         passos: list[tuple] = []
-        no_ar = {"exe": em_uso / "MultiPC-KVM.exe" if com_tarefa else None}
+        no_ar = {"exe": em_uso / "MultiPC-KVM.exe" if com_tarefa and not parado
+                 else None}
 
         def registrar(xml, rodar):
             novo = "Program Files" in xml or xml == "XML-DO-DESTINO"
@@ -5628,6 +5630,8 @@ def teste_instalacao() -> None:
             conteudo = (alvo / "MultiPC-KVM.exe").read_bytes()
             if rodar and (sobe or conteudo == b"velho"):
                 no_ar["exe"] = alvo / "MultiPC-KVM.exe"
+                if (alvo / svc.ARQ_INSTALADOR_ESPERA).is_file():
+                    (alvo / svc.ARQ_AGENTE_DE_PE).write_text(conf.VERSAO)
 
         def parar():
             passos.append(("parar",))
@@ -5640,8 +5644,10 @@ def teste_instalacao() -> None:
         svc.parar_tarefa = parar
         svc.registrar = registrar
         svc._rodar = lambda *a: passos.append(("rodar", *a)) or (0, "")
-        motor.outro_motor_no_ar = lambda *a: no_ar["exe"] is not None
-        atu.processos_antigos = lambda exe, t: [1] if no_ar["exe"] == exe else []
+        # Como no PC de verdade: o processo SYSTEM aparece pelo nome, sem o caminho.
+        atu._listar_processos = lambda: ([(1, 0, "MultiPC-KVM.exe")]
+                                         if no_ar["exe"] is not None else [])
+        atu._criacao_e_imagem = lambda pid: None
         atu.conferir_executavel = lambda p: (
             passos.append(("conferir", p.read_bytes())), confere)[1]
         diagnostico.elevado = lambda: admin
@@ -5651,7 +5657,7 @@ def teste_instalacao() -> None:
             passos.append(("proteger", p, p.read_bytes())), True)[1]
         ins.quem_pode_alterar = lambda p: {"S-1-1-0"} if larga else set()
         ins._criar_atalho = lambda exe: passos.append(("atalho", exe))
-        ins.TEMPO_DE_PE, ins.PRAZO_PARA_SUBIR, ins.ESPERA_DO_ANTIGO = 0.1, 1.5, 1.0
+        ins.PRAZO_PARA_SUBIR, ins.ESPERA_DO_ANTIGO = 1.5, 1.0
         return antiga, baixado, destino, passos
 
     def rodar(baixado, destino) -> tuple[bool, str]:
@@ -5689,7 +5695,8 @@ def teste_instalacao() -> None:
             checar("e o texto diz que ela ainda tem a chave",
                    str(antiga) in texto and "chave" in texto)
             checar("nao sobra arquivo de passagem",
-                   not list(destino.glob("*.novo.exe")) + list(destino.glob("*.antigo.exe")))
+                   not list(destino.glob("*.novo.exe")) + list(destino.glob("*.antigo.exe"))
+                   + list(destino.glob("instalacao-*.txt")))
 
         with tempfile.TemporaryDirectory() as tmp:
             antiga, baixado, destino, passos = cenario(tmp, sobe=False)
@@ -5701,6 +5708,14 @@ def teste_instalacao() -> None:
             checar("com o firewall do lugar antigo",
                    [p for p in passos if p[0] == "firewall"][-1][2]
                    == str(antiga / "MultiPC-KVM.exe"))
+
+        # 23/12/2026, no PC da direita: o usuario saiu do programa antes de instalar, a
+        # instalacao se desfez e ele ficou sem KVM.
+        with tempfile.TemporaryDirectory() as tmp:
+            antiga, baixado, destino, passos = cenario(tmp, sobe=False, parado=True)
+            ok, texto = rodar(baixado, destino)
+            checar("desfez com o antigo parado: o antigo sobe assim mesmo",
+                   not ok and svc.rodando() and "no ar" in texto, texto)
 
         with tempfile.TemporaryDirectory() as tmp:
             antiga, baixado, destino, passos = cenario(tmp, instalado_no_destino=True)
@@ -5760,6 +5775,52 @@ def teste_instalacao() -> None:
                     del sys.frozen
     finally:
         for m, n, valor in originais:
+            setattr(m, n, valor)
+
+    # -- o atalho, de verdade, numa pasta temporaria
+    with tempfile.TemporaryDirectory() as tmp:
+        ins._criar_atalho(pathlib.Path(sys.executable), tmp)
+        atalhos = list(pathlib.Path(tmp).glob("*.lnk"))
+        checar("cria o atalho", [a.name for a in atalhos] == [f"{conf.APP}.lnk"])
+
+    # -- o agente responde ao instalador (o motor e' de mentira, o laco e' o real)
+    class MotorFalso:
+        def __init__(self, cfg):
+            self.voltas = 0
+        def iniciar(self, cfg):
+            pass
+        def ativo(self):
+            self.voltas += 1
+            return self.voltas < 6
+        def parar(self):
+            pass
+        tela_bloqueou = lambda self, d: None
+
+    import bandeja
+    guardados = [(motor, "Motor", motor.Motor), (bandeja, "criar", bandeja.criar),
+                 (svc, "TEMPO_DE_PE", svc.TEMPO_DE_PE),
+                 (svc, "INTERVALO_DE_VIGIA", svc.INTERVALO_DE_VIGIA),
+                 (conf, "pasta_do_executavel", conf.pasta_do_executavel),
+                 (ew, "SEGUIR_DESKTOP", ew.SEGUIR_DESKTOP)]
+    try:
+        motor.Motor, bandeja.criar = MotorFalso, lambda *a, **k: None
+        svc.INTERVALO_DE_VIGIA = 0.05
+        for nome, pede, tempo, esperado in (
+                ("com o recado, o agente responde a versao", True, 0.1, True),
+                ("motor que cai antes do prazo nao responde", True, 5.0, False),
+                ("sem recado, nao escreve nada", False, 0.1, False)):
+            with tempfile.TemporaryDirectory() as tmp:
+                pasta = pathlib.Path(tmp)
+                conf.pasta_do_executavel = lambda p=pasta: p
+                svc.TEMPO_DE_PE = tempo
+                if pede:
+                    ins._pedir_resposta(pasta)
+                svc.rodar_agente({})
+                resposta = pasta / svc.ARQ_AGENTE_DE_PE
+                checar(nome, resposta.is_file() == esperado and (
+                    not esperado or resposta.read_text() == conf.VERSAO))
+    finally:
+        for m, n, valor in guardados:
             setattr(m, n, valor)
 
     # -- a regra do firewall da pasta ANTIGA nao vale para o lugar novo

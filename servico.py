@@ -76,6 +76,12 @@ SAIDA_JA_RODANDO = 3  # o agente (Python ou Rust) achou outro motor no ar
 VIDA_CURTA = 10.0
 PAUSA_APOS_FALHA = 5.0
 INTERVALO_DE_VIGIA = 0.3
+# Recado entre o instalador e o agente que ele acabou de por no ar (instalacao.py):
+# o primeiro arquivo pede, o segundo responde com a versao depois de TEMPO_DE_PE
+# segundos com o motor ativo.
+ARQ_INSTALADOR_ESPERA = "instalacao-espera.txt"
+ARQ_AGENTE_DE_PE = "instalacao-ok.txt"
+TEMPO_DE_PE = 10.0
 
 
 # -- onde o agente avisa em que desktop quer nascer --------------------------
@@ -788,6 +794,8 @@ def rodar_agente(cfg: dict) -> int:
     except Exception:
         log.warning("nao consegui por o icone na bandeja", exc_info=True)
 
+    nasceu = time.monotonic()
+    instalador_espera = (conf.pasta_do_executavel() / ARQ_INSTALADOR_ESPERA).is_file()
     config_visto = _mtime_do_config()
     # O que ja' estava pedido no config antes de nascer este agente NUNCA roda: o
     # agente renasce a cada bloqueio de tela, e repetir um "desligar todos" velho
@@ -822,9 +830,21 @@ def rodar_agente(cfg: dict) -> int:
             if not m.ativo():
                 log.error("o motor parou sozinho")
                 return 1
+            if instalador_espera and time.monotonic() - nasceu >= TEMPO_DE_PE:
+                instalador_espera = False
+                _responder_ao_instalador()
     finally:
         m.parar()
         tirar_da_bandeja(icone)
+
+
+def _responder_ao_instalador() -> None:
+    try:
+        (conf.pasta_do_executavel() / ARQ_AGENTE_DE_PE).write_text(
+            conf.VERSAO, encoding="utf-8")
+        log.info("avisei o instalador que o motor esta' de pe'")
+    except OSError:
+        log.warning("nao consegui avisar o instalador", exc_info=True)
 
 
 INTERVALO_DO_CONFIG = 2.0  # s entre olhadas no config.json por mudanca de audio

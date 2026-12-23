@@ -6,7 +6,7 @@ rem  O inicio automatico roda o MultiPC-KVM.exe como SYSTEM. Numa pasta que um
 rem  usuario comum altera, qualquer programa dele pode trocar o .exe e virar
 rem  SYSTEM. Em Arquivos de Programas so' Administrador altera.
 rem
-rem  Ponha este .bat ao lado do MultiPC-KVM.exe (2.11.0 ou mais novo), em
+rem  Ponha este .bat ao lado do MultiPC-KVM.exe (2.11.1 ou mais novo), em
 rem  qualquer pasta, e de' dois cliques. Ele acha sozinho a instalacao que ja'
 rem  existe neste PC e leva a configuracao, a contagem de uso, o agente em Rust,
 rem  o Firewall e o inicio automatico. Se nao der certo, volta tudo como estava.

@@ -115,7 +115,7 @@ usuário comum altera (`C:\Dev`, a área de trabalho, uma pasta compartilhada), 
 programa desse usuário pode trocar o `.exe` e virar SYSTEM no próximo boot. Em
 `C:\Program Files` só Administrador altera.
 
-O **`instalar.bat`** (v2.11.0, vem no Release; equivale a `MultiPC-KVM.exe --instalar`)
+O **`instalar.bat`** (v2.11.1, vem no Release; equivale a `MultiPC-KVM.exe --instalar`)
 instala ali **e também muda uma instalação que já funciona**, sem reconfigurar nada.
 Rode-o de qualquer pasta, em cada PC:
 
@@ -126,7 +126,7 @@ Rode-o de qualquer pasta, em cada PC:
    junto com o download é ignorado se já houver instalação.
 4. Refaz as regras do Firewall, que são presas ao caminho do `.exe`, e aponta a tarefa
    para o lugar novo.
-5. Espera o programa ficar no ar por 10 s seguidos. Se não ficar em 90 s, **volta tudo
+5. Espera o agente novo avisar que está no ar há 10 s. Se não avisar em 90 s, **volta tudo
    como estava**. O motivo fica no `multipc-kvm-instalacao.log`, ao lado do instalador.
 
 O teclado e o mouse compartilhados param por cerca de um minuto. Se a janela do programa
