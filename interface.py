@@ -105,6 +105,8 @@ class Janela(tk.Tk):
         self.paleta = tm.cores(self.cfg.get("tema", tm.SISTEMA))
         self._estilo_ttk()
         self.configure(bg=self._cor("fundo"))
+        for combo in (self.combo_eu, self.combo_ip):
+            self._pintar_lista(combo)
         for widget, mapa in list(self._pintados):
             try:
                 widget.configure(**{op: self._cor(n) for op, n in mapa.items()})
@@ -127,25 +129,84 @@ class Janela(tk.Tk):
             estilo.theme_use("clam" if escuro else "vista")
         except tk.TclError:
             pass
+        # A lista que abre do Combobox e' um Listbox do tk: nao segue o ttk.
+        for opcao, cor in self._cores_da_lista(escuro).items():
+            self.option_add(f"*TCombobox*Listbox.{opcao}", cor)
         if not escuro:
             return
         fundo, texto = self._cor("fundo"), self._cor("log_texto")
         campo, borda = self._cor("celula"), self._cor("celula_borda")
+        linha, desligado = self._cor("linha"), self._cor("desligado")
         estilo.configure(".", background=fundo, foreground=texto,
-                         fieldbackground=campo, bordercolor=borda)
+                         fieldbackground=campo, bordercolor=linha,
+                         lightcolor=fundo, darkcolor=fundo, arrowcolor=texto)
+        # Por estado (desligado, mouse em cima, so' leitura) o "clam" traz as cores
+        # CLARAS dele, que ganham das de cima: sem refazer estes mapas, a opcao
+        # desligada vira uma faixa clara e o texto do Combobox some.
+        estilo.map(".", background=[("disabled", fundo), ("active", borda)],
+                   foreground=[("disabled", desligado)],
+                   arrowcolor=[("disabled", desligado)])
         for nome in ("TFrame", "TLabel", "TLabelframe", "TCheckbutton",
                      "TRadiobutton"):
             estilo.configure(nome, background=fundo, foreground=texto)
+        for nome in ("TCheckbutton", "TRadiobutton"):
+            estilo.configure(nome, indicatorbackground=campo,
+                             indicatorforeground=texto, upperbordercolor=linha,
+                             lowerbordercolor=linha)
+            estilo.map(nome, background=[("active", fundo)],
+                       indicatorbackground=[("disabled", fundo), ("pressed", borda)],
+                       indicatorforeground=[("disabled", desligado)])
         estilo.configure("TLabelframe.Label", background=fundo, foreground=texto)
-        estilo.configure("TButton", background=campo, foreground=texto)
-        estilo.map("TButton", background=[("active", borda)])
+        # A folga padrao do "clam" (5) faz cada botao 6 px mais alto que no "vista":
+        # somadas as fileiras, o rodape (e o botao de tema) saia de uma tela 1080.
+        estilo.configure("TButton", background=campo, foreground=texto,
+                         padding=(5, 2))
+        estilo.map("TButton", background=[("disabled", fundo), ("active", borda)],
+                   lightcolor=[("pressed", borda)], darkcolor=[("pressed", borda)],
+                   bordercolor=[("disabled", borda)])
         estilo.configure("TEntry", fieldbackground=campo, foreground=texto,
                          insertcolor=texto)
-        estilo.configure("TCombobox", fieldbackground=campo, foreground=texto)
+        estilo.configure("TCombobox", fieldbackground=campo, foreground=texto,
+                         background=campo, insertcolor=texto)
+        for nome in ("TEntry", "TCombobox"):
+            estilo.map(nome, fieldbackground=[("disabled", fundo), ("readonly", campo)],
+                       foreground=[("disabled", desligado), ("readonly", texto)],
+                       bordercolor=[("disabled", borda), ("focus", self._cor("pc"))],
+                       lightcolor=[("focus", fundo)])
+        # So' leitura nao tem texto a selecionar: sem o realce depois da escolha.
+        estilo.map("TCombobox", background=[("disabled", fundo), ("active", borda)],
+                   selectbackground=[("readonly", campo)],
+                   selectforeground=[("readonly", texto)])
         estilo.configure("Treeview", background=campo, foreground=texto,
                          fieldbackground=campo)
+        estilo.map("Treeview", background=[("selected", self._cor("pc_selecionado"))],
+                   foreground=[("selected", self._cor("texto_no_pc"))])
         estilo.configure("Treeview.Heading", background=borda, foreground=texto)
-        estilo.configure("TScrollbar", background=campo, troughcolor=fundo)
+        estilo.map("Treeview.Heading",
+                   background=[("disabled", fundo), ("active", linha)],
+                   foreground=[("disabled", desligado),
+                               ("active", self._cor("texto_no_pc"))])
+        for nome in ("TScrollbar", "TScale"):
+            estilo.configure(nome, background=linha, troughcolor=campo)
+            estilo.map(nome, background=[("disabled", campo), ("active", desligado)])
+
+    def _cores_da_lista(self, escuro: bool) -> dict[str, str]:
+        """Cores da lista que abre do Combobox. No claro, as do proprio Windows."""
+        if not escuro:
+            return {"background": "SystemWindow", "foreground": "SystemWindowText",
+                    "selectBackground": "SystemHighlight",
+                    "selectForeground": "SystemHighlightText"}
+        return {"background": self._cor("celula"), "foreground": self._cor("log_texto"),
+                "selectBackground": self._cor("pc_selecionado"),
+                "selectForeground": self._cor("texto_no_pc")}
+
+    def _pintar_lista(self, combo: ttk.Combobox) -> None:
+        """Repinta a lista de um Combobox que ja' existe: o option_add so' vale para
+        os que nascem depois."""
+        escuro = tm.resolver(self.cfg.get("tema", tm.SISTEMA)) == tm.ESCURO
+        lista = self.tk.call("ttk::combobox::PopdownWindow", str(combo)) + ".f.l"
+        for opcao, cor in self._cores_da_lista(escuro).items():
+            self.tk.call(lista, "configure", f"-{opcao.lower()}", cor)
 
     def _trocar_tema(self) -> None:
         """Alterna claro/escuro e grava a escolha.
@@ -201,8 +262,9 @@ class Janela(tk.Tk):
         ttk.Button(chave, text="Copiar", width=7,
                    command=self._copiar_chave).grid(row=0, column=3)
         self.rotulo_chave_fraca = ttk.Label(
-            chave, foreground="#c0392b",
+            chave,
             text="Chave fraca: qualquer um na rede pode adivinhar. Clique em Gerar.")
+        self._pintar(self.rotulo_chave_fraca, foreground="alerta")
         self.rotulo_chave_fraca.grid(row=1, column=0, columnspan=4, sticky="w",
                                      padx=(8, 4))
         self.rotulo_chave_fraca.grid_remove()
@@ -787,10 +849,11 @@ class Janela(tk.Tk):
         corpo.grid(row=0, column=0)
         linha = 0
         if not sou_servidor:
-            ttk.Label(corpo, justify="left", foreground="#8a5a00", text=(
+            nota = ttk.Label(corpo, justify="left", text=(
                 "Este PC e' cliente: as opcoes abaixo vem do SERVIDOR e valem "
-                "para todos.\nEdite-as la'. So' o cursor desenhado e' deste PC."
-            )).grid(row=linha, column=0, columnspan=2, sticky="w", pady=(0, 8))
+                "para todos.\nEdite-as la'. So' o cursor desenhado e' deste PC."))
+            self._pintar(nota, foreground="nota")
+            nota.grid(row=linha, column=0, columnspan=2, sticky="w", pady=(0, 8))
             linha += 1
 
         variaveis: dict[str, tk.Variable] = {}

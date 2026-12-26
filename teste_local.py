@@ -2340,6 +2340,78 @@ def teste_renomeacao_e_tema() -> None:
            tm.resolver(tm.SISTEMA) in (tm.CLARO, tm.ESCURO))
 
 
+def _contraste(a: str, b: str) -> float:
+    """Contraste entre duas cores #rrggbb, pela conta da WCAG (1 a 21)."""
+    def luz(cor: str) -> float:
+        canais = [int(cor[i:i + 2], 16) / 255 for i in (1, 3, 5)]
+        r, g, b = (c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4
+                   for c in canais)
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b
+    claro, escuro = sorted((luz(a), luz(b)), reverse=True)
+    return (claro + 0.05) / (escuro + 0.05)
+
+
+def teste_leitura_no_tema_escuro() -> None:
+    """Todo texto do tema escuro tem de dar para ler, em qualquer estado.
+
+    O "clam" tem cores proprias por ESTADO, que ganham das cores normais: sem
+    refaze-las, a opcao desligada virava uma faixa clara com texto apagado e o
+    Combobox so' de leitura ficava em branco (texto claro em campo claro).
+    """
+    print("leitura no tema escuro")
+    import tkinter as tk
+    from tkinter import ttk
+    import interface
+
+    j = interface.Janela.__new__(interface.Janela)
+    tk.Tk.__init__(j)
+    try:
+        j.withdraw()
+        j.cfg = {"tema": tm.ESCURO}
+        j.paleta = tm.cores(tm.ESCURO)
+        antes = ttk.Combobox(j, state="readonly")
+        j._estilo_ttk()
+        estilo = ttk.Style(j)
+        ruins = []
+        for nome, atras in (("TLabel", "background"), ("TCheckbutton", "background"),
+                            ("TRadiobutton", "background"), ("TButton", "background"),
+                            ("TEntry", "fieldbackground"),
+                            ("TCombobox", "fieldbackground"),
+                            ("Treeview", "background"),
+                            ("Treeview.Heading", "background")):
+            for estado in ((), ("disabled",), ("active",), ("readonly",), ("focus",),
+                           ("selected",), ("disabled", "readonly"),
+                           ("active", "disabled"), ("readonly", "focus")):
+                nota = _contraste(estilo.lookup(nome, "foreground", estado),
+                                  estilo.lookup(nome, atras, estado))
+                if nota < 4.5:
+                    ruins.append(f"{nome} {estado}: {nota:.1f}")
+        checar("texto e fundo contrastam em todos os estados", not ruins, str(ruins))
+
+        j._pintar_lista(antes)
+        lista = j.tk.call("ttk::combobox::PopdownWindow", str(antes)) + ".f.l"
+        cor = {o: str(j.tk.call(lista, "cget", f"-{o}")) for o in
+               ("background", "foreground", "selectbackground", "selectforeground")}
+        checar("a lista do Combobox que ja' existia tambem muda",
+               _contraste(cor["foreground"], cor["background"]) >= 4.5
+               and _contraste(cor["selectforeground"], cor["selectbackground"]) >= 4.5,
+               str(cor))
+
+        alto = ttk.Button(j, text="x").winfo_reqheight()
+        estilo.theme_use("vista")
+        normal = ttk.Button(j, text="x").winfo_reqheight()
+        checar("o botao nao fica mais alto que no claro (o rodape saia da tela)",
+               alto <= normal, f"{alto} x {normal}")
+    finally:
+        j.destroy()
+
+    ruins = [f"{tema}/{nome}: {_contraste(p[nome], p['fundo']):.1f}"
+             for tema, p in tm.PALETAS.items() for nome in ("nota", "alerta", "desligado")
+             if _contraste(p[nome], p["fundo"]) < 4.5]
+    checar("nota, alerta e opcao desligada legiveis nos dois temas", not ruins,
+           str(ruins))
+
+
 def _da_para_renomear(caminho: pathlib.Path) -> bool:
     """No Windows, renomear falha enquanto alguem mantem o arquivo aberto."""
     provisorio = caminho.with_suffix(caminho.suffix + ".livre")
@@ -5915,6 +5987,7 @@ def main() -> int:
     teste_rede_mudou_de_ip()
     teste_espera_do_sair()
     teste_renomeacao_e_tema()
+    teste_leitura_no_tema_escuro()
     teste_transferencia_de_arquivos()
     teste_regra_de_firewall()
     teste_vigia_do_teclado()

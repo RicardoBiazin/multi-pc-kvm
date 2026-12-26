@@ -28,6 +28,11 @@ PALETAS: dict[str, dict[str, str]] = {
         "aviso_texto": "#7a4a10",
         "log_fundo": "#1e1f22",
         "log_texto": "#d6d8dc",
+        "desligado": "#6b7078",
+        "linha": "#a9afb9",
+        "pc_selecionado": "#2f5fae",
+        "nota": "#8a5a00",
+        "alerta": "#c0392b",
     },
     ESCURO: {
         "fundo": "#1b1d21",
@@ -47,6 +52,12 @@ PALETAS: dict[str, dict[str, str]] = {
         # fundo geral para nao virar o unico retangulo destoante da janela.
         "log_fundo": "#141619",
         "log_texto": "#d6d8dc",
+        # Opcao que nao da' para mudar aqui: apagada, mas ainda legivel.
+        "desligado": "#969ca6",
+        "pc_selecionado": "#36609f",
+        "linha": "#5a616c",       # contorno de campo, botao e quadro
+        "nota": "#e0b060",
+        "alerta": "#ff7b6b",
     },
 }
 
